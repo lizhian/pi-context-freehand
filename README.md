@@ -1,6 +1,6 @@
 # pi-context-freehand
 
-Let the task model decide when to shorten old tool output in [Pi](https://pi.dev/). The model writes the summary. Pi stores the edit in its session history and uses the summary in future requests. The original output stays available to recall.
+FreeHand-style model-managed context for [Pi](https://pi.dev/). The task model sees its context size and session usage after each tool turn, decides when to shorten, drop, or hand off earlier history, and can recall any original entry by ID.
 
 ## Install
 
@@ -12,20 +12,26 @@ pi install git:github.com/lizhian/pi-context-freehand
 
 To try it for one invocation, run `pi -e git:github.com/lizhian/pi-context-freehand`. If Pi is already running after a permanent install, run `/reload`.
 
-## Use
+## How it works
 
-The model can call `context_freehand` as the task progresses. You can also ask it to shorten test logs once it has extracted the failures and reproduction steps.
+After each completed tool turn, the extension appends a hidden (`display: false`) `[context_freehand]` status line reporting turn count, estimated context usage, and cumulative tokens and cost. Persisting it in the session keeps provider prompt-cache prefixes intact across turns.
+
+Pi's threshold auto-compaction is disabled by default so the model owns routine cleanup, matching FreeHand. Overflow recovery and manual `/compact` still work. Pass `--freehand-auto-compact` to keep Pi's threshold auto-compaction enabled.
+
+The model manages its context through one model-only tool, `context_freehand`:
 
 | Action | What it does |
 | --- | --- |
-| `inspect` | Shows the estimated context usage and IDs of up to eight large text tool results in the active context. |
-| `shorten` | Takes an ID and a shorter, model-written summary. Pi appends the edit after the tool batch and preserves the original tool call/result pairing. The replacement starts with a `[context_freehand summary of <id>]` marker. The edit must save at least 2,000 characters, counting the summary twice because it also stays in the `shorten` call. If two calls from this extension target the same ID in one batch, the last valid one wins. If the batch is aborted, the edit is not applied. |
-| `recall` | Reads a bounded page of the original recorded output on the active branch, including entries older than Pi's latest compaction. Use the returned offset for the next page. Recalled pages can be shortened later like any other output. |
+| `inspect` | Shows the current usage line and IDs of up to 10 largest editable entries in the active context (`toolResult`, `assistant`, `user`, and `custom` messages). |
+| `shorten` | Replaces an earlier entry with a model-written summary (up to 2,000 chars) prefixed with `[context_freehand summary of <id>; use recall for the original]`. Preserves assistant `toolCall` blocks and signed/redacted `thinking` blocks. Must save at least 2,000 characters, counting the summary twice because it also stays in the `shorten` call. |
+| `drop` | Omits an earlier assistant turn together with all of its paired `toolResult` entries (or a `custom` message) when dropping saves at least 2,000 characters. User messages can only be shortened. |
+| `handoff` | Starts a fresh context from a standalone model-written summary (up to 20,000 chars) via a Pi `compaction` entry (`firstKeptEntryId: null`). Call it by itself; earlier entries stay on disk and remain recallable by ID. |
+| `recall` | Reads a bounded 2,000-character page of any original entry on the active branch, including shortened, dropped, and pre-handoff entries. |
 
-Only previous text-only tool results are eligible for edits. Each edit invalidates the provider's prompt cache after the edited entry, so the model is told to shorten only large outputs. Pi's built-in compaction remains configured as usual. The extension uses Pi's session store and the current task model.
+Edits and handoffs apply at `turn_end` only if the tool batch completes. Each edit invalidates the provider's prompt cache after the edited entry, so the model is told to edit large entries and batch edits together.
 
-Inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand). The extension uses [Pi's native context edits](https://docs.pi.dev/latest/session-format#contexteditentry).
+Inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand). Built on [Pi's native `context_edit`](https://docs.pi.dev/latest/session-format#contexteditentry) and `compaction` session entries instead of letting the model rewrite raw transcript JSON.
 
 ## Test
 
-Run `npm test` with Pi 1.7.0 on your PATH. The CLI test uses a scripted provider and an isolated session directory, with no credentials or model service required.
+Run `npm test` with Pi 1.7.0 on your PATH. The CLI tests use Pi's scripted Faux provider and isolated session directories, with no credentials or model service required.
