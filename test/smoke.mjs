@@ -13,7 +13,7 @@ function runPi(directory, session, prompt, mode, extraArgs = []) {
   const agentDir = join(directory, "agent");
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-    compaction: { enabled: true, reserveTokens: 18_000, keepRecentTokens: 500 },
+    compaction: { enabled: true, reserveTokens: 18_500, keepRecentTokens: 500 },
   }));
   const args = [
     "--agent-dir", agentDir, "--session", session, "--offline",
@@ -29,31 +29,36 @@ function runPi(directory, session, prompt, mode, extraArgs = []) {
   });
 }
 
-test("Pi manages context FreeHand-style: status lines, shorten, paired drop, handoff, and recall on resume", () => {
+test("Pi manages context FreeHand-style: tool-attached status, shorten, paired drop, partial/full handoff, and image recall on resume", () => {
   const directory = mkdtempSync(join(tmpdir(), "pi-context-freehand-"));
   const session = join(directory, "session.jsonl");
   try {
-    assert.equal(runPi(directory, session, "Run phase 1. " + "u".repeat(4_000), "edit").trim(), "EDIT_OK");
+    const out = runPi(directory, session, "Run phase 1. " + "u".repeat(4_000), "edit").trim();
+    assert.ok(out.startsWith("EDIT_OK "));
     const phase1Entries = readFileSync(session, "utf8").trim().split("\n").map(JSON.parse);
 
-    // Status lines persisted with display:false after tool turns, and NOT after final assistant reply.
-    const statuses = phase1Entries.filter((e) => e.type === "custom_message" && e.customType === "context_freehand");
-    assert.ok(statuses.length >= 4);
-    assert.ok(statuses.every((e) => e.display === false && e.content.startsWith("[context_freehand] turn ")));
+    // No standalone custom_message status lines (avoids consecutive user turns on Bedrock/strict providers).
+    assert.equal(phase1Entries.filter((e) => e.type === "custom_message").length, 0);
+    // Original non-plugin toolResult entries on disk stay clean without status suffix.
+    const rawToolResults = phase1Entries.filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName !== "context_freehand");
+    assert.ok(rawToolResults.every((e) => !JSON.stringify(e.message.content).includes("[context_freehand] turn ")));
     assert.equal(phase1Entries[phase1Entries.length - 1].message?.role, "assistant");
 
-    // 5 edits: logResult shorten, logAssistant shorten, user shorten, 2 noise paired drops (assistant + toolResult).
+    // Status lines attached via context_edit on turns 1..5 (5) + 6 model edits + 2 omitted partial-handoff entries = 13.
     const edits = phase1Entries.filter((e) => e.type === "context_edit");
-    assert.equal(edits.length, 5);
+    assert.equal(edits.length, 13);
     const drops = edits.filter((e) => e.replacement === null);
-    assert.equal(drops.length, 2);
+    assert.equal(drops.length, 4);
 
-    // Exactly 1 compaction from handoff (threshold auto-compaction was cancelled).
+    // Exactly 2 compactions: partial handoff (with firstKeptEntryId) + full handoff (self-retaining); threshold auto-compaction was cancelled.
     const compactions = phase1Entries.filter((e) => e.type === "compaction");
-    assert.equal(compactions.length, 1);
-    assert.ok(compactions[0].summary.includes("Goal: verify recall."));
+    assert.equal(compactions.length, 2);
+    assert.ok(compactions[0].summary.includes("Partial checkpoint before thinking turn."));
+    assert.notEqual(compactions[0].firstKeptEntryId, compactions[0].id);
+    assert.ok(compactions[1].summary.includes("Goal: verify recall."));
+    assert.equal(compactions[1].firstKeptEntryId, compactions[1].id);
 
-    // Resume and recall pre-handoff shortened and dropped entries.
+    // Resume: recall pre-handoff text (surrogate-safe) + image, and reject dropping plain assistant reply.
     assert.equal(runPi(directory, session, "Resume phase 2.", "resume").trim(), "RESUME_OK");
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -69,6 +74,17 @@ test("--freehand-auto-compact re-enables Pi threshold auto-compaction", () => {
     const compaction = entries.find((e) => e.type === "compaction");
     assert.ok(compaction, "expected threshold auto-compaction when flag is enabled");
     assert.ok(compaction.summary.includes("AUTO_COMPACT_SUMMARY"));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("aborted assistant turns are excluded from inspect and alternation checks", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-context-freehand-abort-"));
+  const session = join(directory, "session.jsonl");
+  try {
+    assert.throws(() => runPi(directory, session, "Start before abort.", "aborted-setup"), { status: 1 });
+    assert.equal(runPi(directory, session, "Retry after abort.", "aborted-check").trim(), "ABORTED_CHECK_OK");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
