@@ -3,8 +3,9 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const original = "a".repeat(1_999) + "🧪" + "Original failure details";
+const original = "a".repeat(1_999) + "🧪" + "Original failure details" + "b".repeat(3_000);
 const summary = "One test failed. See the original output for the details.";
+const edited = (id: string) => `[context_freehand summary of ${id}; use recall for the original]\n${summary}`;
 const logId = "log-call";
 const tool = "context_freehand";
 
@@ -43,7 +44,7 @@ export default function (pi: ExtensionAPI) {
     ({ messages }) => {
       assert.ok(targetId);
       assert.ok(messages.some((msg) => msg.role === "toolResult" && msg.toolCallId === logId
-        && msg.content[0]?.type === "text" && msg.content[0].text === summary));
+        && msg.content[0]?.type === "text" && msg.content[0].text === edited(targetId)));
       return call(tool, { action: "recall", id: targetId }, "recall-first");
     },
     ({ messages }) => {
@@ -56,7 +57,8 @@ export default function (pi: ExtensionAPI) {
     ({ messages }) => {
       const page = messages.find((msg) => msg.role === "toolResult" && msg.toolCallId === "recall-second");
       assert.ok(page?.role === "toolResult" && page.content[0]?.type === "text");
-      assert.ok(page.content[0].text.endsWith("🧪Original failure details"));
+      assert.ok(page.content[0].text.includes("Next offset: 3999."));
+      assert.ok(page.content[0].text.includes("\n\n🧪Original failure details"));
       return fauxAssistantMessage("RESUME_OK");
     },
   ] : [
@@ -71,15 +73,16 @@ export default function (pi: ExtensionAPI) {
         fauxToolCall(tool, { action: "shorten", id: targetId, summary }, { id: "final-edit" }),
         fauxToolCall(tool, { action: "shorten", id: "missing-entry", summary }, { id: "invalid-edit" }),
         fauxToolCall(tool, { action: "shorten", id: targetId, summary: "   " }, { id: "blank-edit" }),
+        fauxToolCall(tool, { action: "shorten", id: targetId, summary: "x".repeat(1_500) }, { id: "small-saving-edit" }),
       ], { stopReason: "toolUse" });
     },
     ({ messages }) => {
       const result = messages.find((msg) => msg.role === "toolResult" && msg.toolCallId === logId);
       assert.ok(result?.role === "toolResult" && result.content[0]?.type === "text");
-      assert.equal(result.content[0].text, summary);
+      assert.equal(result.content[0].text, edited(targetId));
       assert.ok(messages.some((msg) => msg.role === "assistant"
         && msg.content.some((block) => block.type === "toolCall" && block.id === logId)));
-      for (const id of ["invalid-edit", "blank-edit"]) {
+      for (const id of ["invalid-edit", "blank-edit", "small-saving-edit"]) {
         assert.ok(messages.some((msg) => msg.role === "toolResult" && msg.toolCallId === id && msg.isError));
       }
       return fauxAssistantMessage("EDIT_OK");

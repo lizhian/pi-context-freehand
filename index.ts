@@ -10,9 +10,19 @@ import { Type } from "typebox";
 const toolName = "context_freehand";
 const summaryLimit = 2_000;
 const pageSize = 2_000;
+const minSaving = 2_000;
+
+function replacementText(id: string, summary: string) {
+  return `[context_freehand summary of ${id}; use recall for the original]\n${summary}`;
+}
+
+// The summary also stays in context inside the shorten call, so it counts twice.
+function savesEnough(length: number, id: string, summary: string) {
+  return length - replacementText(id, summary).length - summary.length >= minSaving;
+}
 
 function textOutput(message: AgentMessage | undefined): string | undefined {
-  if (message?.role !== "toolResult" || message.toolName === toolName) return;
+  if (message?.role !== "toolResult") return;
   if (!message.content.every((block): block is TextContent => block.type === "text")) return;
   return message.content.map((block) => block.text).join("\n");
 }
@@ -37,6 +47,7 @@ export default function (pi: ExtensionAPI) {
     description: "Inspect context usage and long tool outputs, shorten a completed text tool result using your own summary, or recall a page of original output.",
     promptGuidelines: [
       "When a phase is complete and a bulky tool output is no longer useful verbatim, you can use context_freehand to shorten it. Preserve facts needed to continue, and recall the original by ID if needed.",
+      "Only shorten large outputs: each edit invalidates the prompt cache after the edited entry, and the summary also stays in your shorten call.",
     ],
     exposure: "model-only",
     parameters: Type.Object({
@@ -76,11 +87,11 @@ export default function (pi: ExtensionAPI) {
       const target = candidates(ctx.sessionManager.buildSessionProjection().entries).find(({ id }) => id === params.id);
       if (!target) throw new Error("No eligible text tool result with that ID in the active context.");
       const summary = params.summary?.trim();
-      if (!summary || summary.length >= target.text.length) {
-        throw new Error("Provide a non-empty summary shorter than the current output.");
+      if (!summary || !savesEnough(target.text.length, target.id, summary)) {
+        throw new Error(`Provide a non-empty summary that saves at least ${minSaving} characters. The summary counts twice: in the edit and in this call.`);
       }
       return {
-        ...textResult(`Edit for ${target.id} queued for the end of this tool batch.`),
+        ...textResult(`Edit for ${target.id} will apply if this tool batch completes.`),
         details: { targetId: target.id, summary },
       };
     },
@@ -98,8 +109,8 @@ export default function (pi: ExtensionAPI) {
       if (!details || typeof details !== "object" || !("targetId" in details) || !("summary" in details)) continue;
       const { targetId, summary } = details;
       if (typeof targetId !== "string" || typeof summary !== "string" || currentBatch.has(targetId)) continue;
-      if (!summary.trim() || summary.length > summaryLimit || summary.length >= (active.get(targetId) ?? 0)) continue;
-      edits.set(targetId, { type: "context_edit", targetId, replacement: { content: summary } });
+      if (!summary.trim() || summary.length > summaryLimit || !savesEnough(active.get(targetId) ?? 0, targetId, summary)) continue;
+      edits.set(targetId, { type: "context_edit", targetId, replacement: { content: replacementText(targetId, summary) } });
     }
     if (edits.size) return { entries: [...event.entries, ...edits.values()] };
   });

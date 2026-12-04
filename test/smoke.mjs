@@ -31,8 +31,11 @@ test("Pi shortens tool output, persists one edit, and recalls the original on re
     assert.equal(edits.length, 1);
     const original = entries.find(({ id }) => id === edits[0].targetId);
     assert.equal(original.message.toolCallId, "log-call");
-    assert.equal(original.message.content[0].text, "a".repeat(1_999) + "🧪Original failure details");
-    assert.equal(edits[0].replacement.content[0].text, "One test failed. See the original output for the details.");
+    assert.equal(original.message.content[0].text, "a".repeat(1_999) + "🧪Original failure details" + "b".repeat(3_000));
+    assert.equal(
+      edits[0].replacement.content[0].text,
+      `[context_freehand summary of ${original.id}; use recall for the original]\nOne test failed. See the original output for the details.`,
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

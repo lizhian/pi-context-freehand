@@ -2,6 +2,7 @@
   "name": "pi-context-freehand",
   "version": "0.1.0",
   "description": "Let the task model curate its own context in Pi.",
+  "license": "MIT",
   "type": "module",
   "keywords": ["pi-package", "context-management"],
   "repository": {
