@@ -1,0 +1,23 @@
+{
+  "name": "pi-context-freehand",
+  "version": "0.1.0",
+  "description": "Let the task model curate its own context in Pi.",
+  "type": "module",
+  "keywords": ["pi-package", "context-management"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lizhian/pi-context-freehand.git"
+  },
+  "scripts": {
+    "test": "node --test test/smoke.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
