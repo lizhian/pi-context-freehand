@@ -17,6 +17,11 @@ const inspectPageSize = 30;
 // shortcut: images count as a flat 4,800 characters (~1,200 tokens); measure real image tokens if this misjudges the meter.
 const imageSize = 4_800;
 const autoCompactFlag = "freehand-auto-compact";
+const summaryMark = "[context_freehand summary of ";
+const handoffAppliedMark = "handoff applied; supersedes [context_freehand] lines with a lower turn number";
+const handoffNotApplied = " | handoff not applied: context changed this turn; call handoff again if still needed";
+const handoffNote = `[context_freehand]${handoffNotApplied}`;
+const fmt = (value: number) => value.toLocaleString("en-US");
 
 type Action =
   | { action: "shorten"; id: string; summary: string }
@@ -72,7 +77,7 @@ function size(content: ContextEditableContent, replaceableOnly = false): number 
 }
 
 function replacementText(id: string, summary: string) {
-  return `[context_freehand summary of ${id}; use recall for the original]\n${summary}`;
+  return `${summaryMark}${id}; use recall for the original]\n${summary}`;
 }
 
 // Keep tool calls (for pairing), signed/redacted thinking, and textSignature in their original order.
@@ -221,10 +226,17 @@ function entryUsage(entry: SessionEntry) {
   if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") return entry.usage;
 }
 
-function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0, handoff = false): string {
-  const usage = ctx.getContextUsage();
-  // Turns count along the branch so every line in context has a lower number than a newer one, even after /fork.
-  const turns = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
+function archivedEntries(branch: SessionEntry[], visible: Set<string>, busy: Set<string> = new Set()) {
+  return branch.flatMap((entry): { id: string; label: string; content: ContextEditableContent }[] => {
+    if (visible.has(entry.id) || busy.has(entry.id)) return [];
+    if (entry.type === "custom_message") return [{ id: entry.id, label: "custom", content: entry.content }];
+    if (entry.type !== "message" || !isEditable(entry.message) || isSkippedAssistant(entry.message)) return [];
+    const label = entry.message.role === "toolResult" ? `tool ${entry.message.toolName}` : entry.message.role;
+    return [{ id: entry.id, label, content: entry.message.content }];
+  });
+}
+
+function usageTotals(ctx: ExtensionContext) {
   const total = { input: 0, cacheRead: 0, output: 0, cost: 0 };
   // Spend is session-wide like FreeHand's counters and Pi's footer: it does not shrink when /tree moves to another branch.
   for (const entry of ctx.sessionManager.getEntries()) {
@@ -235,32 +247,158 @@ function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0, handoff = f
     total.output += u.output;
     total.cost += u.cost.total;
   }
-  const n = (value: number) => value.toLocaleString("en-US");
+  return total;
+}
+
+function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0, handoff = false): string {
+  const usage = ctx.getContextUsage();
+  // Turns count along the branch so every line in context has a lower number than a newer one, even after /fork.
+  const turns = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
+  const total = usageTotals(ctx);
   let context = "unknown";
   if (handoff) {
-    context = `unknown until the next response${usage ? ` / ${n(usage.contextWindow)} tokens` : ""}`;
+    context = `unknown until the next response${usage ? ` / ${fmt(usage.contextWindow)} tokens` : ""}`;
   } else if (usage) {
     if (usage.tokens == null) {
-      context = `unknown / ${n(usage.contextWindow)} tokens`;
+      context = `unknown / ${fmt(usage.contextWindow)} tokens`;
     } else {
       const tokens = Math.max(0, usage.tokens - Math.round(savedChars / 4));
       const pct = Math.round((tokens / usage.contextWindow) * 100);
-      context = `${savedChars !== 0 ? "~" : ""}${n(tokens)} / ${n(usage.contextWindow)} tokens (${pct}%)`;
+      context = `${savedChars !== 0 ? "~" : ""}${fmt(tokens)} / ${fmt(usage.contextWindow)} tokens (${pct}%)`;
     }
   }
   const applied = handoff
-    ? " | handoff applied; supersedes [context_freehand] lines with a lower turn number"
+    ? ` | ${handoffAppliedMark}`
     : editCount > 0 ? ` | ${editCount} edit${editCount === 1 ? "" : "s"} applied` : "";
   const startedAt = Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "");
   const elapsed = Number.isFinite(startedAt) ? ` | ${Math.max(0, (Date.now() - startedAt) / 60_000).toFixed(1)} min elapsed` : "";
-  return `[context_freehand] turn ${turns} | context ${context}${applied} | total in ${n(total.input)} (cached ${n(total.cacheRead)}) out ${n(total.output)}, $${total.cost.toFixed(4)}${elapsed}`;
+  return `[context_freehand] turn ${turns} | context ${context}${applied} | total in ${fmt(total.input)} (cached ${fmt(total.cacheRead)}) out ${fmt(total.output)}, $${total.cost.toFixed(4)}${elapsed}`;
+}
+
+function isShortenEdit(entry: Extract<SessionEntry, { type: "context_edit" }>): boolean {
+  if (!entry.replacement) return false;
+  const { content } = entry.replacement;
+  const firstText = typeof content === "string"
+    ? content
+    : content.find((block): block is TextContent => block.type === "text")?.text;
+  return firstText?.startsWith(`${summaryMark}${entry.targetId};`) ?? false;
+}
+
+// Only where turn_end appends the note: summaries the model or Pi wrote may quote it mid-text.
+function hasSkippedHandoff(entry: SessionEntry): boolean {
+  if (entry.type === "compaction") return Boolean(entry.fromHook) && entry.summary.endsWith(handoffNote);
+  if (entry.type === "custom_message") {
+    if (typeof entry.content === "string") return entry.content.endsWith(handoffNote);
+    const last = entry.content.at(-1);
+    return last?.type === "text" && last.text === handoffNote;
+  }
+  if (entry.type === "context_edit" && entry.replacement && Array.isArray(entry.replacement.content)) {
+    const last = entry.replacement.content.at(-1);
+    return last?.type === "text" && last.text.startsWith("[context_freehand] turn ") && last.text.endsWith(handoffNotApplied);
+  }
+  return false;
+}
+
+function statusReport(ctx: ExtensionContext, autoCompactEnabled: boolean): string {
+  const projected = ctx.sessionManager.buildSessionProjection().entries;
+  const branch = ctx.sessionManager.getBranch();
+  const active = editable(projected);
+  const visible = new Set(active.map((entry) => entry.id));
+  const archived = archivedEntries(branch, visible);
+  const total = usageTotals(ctx);
+  const cacheHit = total.input > 0 ? `${((total.cacheRead / total.input) * 100).toFixed(1)}%` : "n/a";
+
+  const roles = { user: 0, assistant: 0, toolResult: 0, custom: 0 };
+  let activeChars = 0;
+  for (const { message } of active) {
+    roles[message.role]++;
+    activeChars += size(message.content);
+  }
+  for (const { messages } of projected) {
+    for (const m of messages) {
+      if (m.role === "compactionSummary" || m.role === "branchSummary") activeChars += m.summary.length;
+      else if (m.role === "bashExecution" && !m.excludeFromContext) activeChars += m.command.length + m.output.length;
+    }
+  }
+
+  let rawChars = 0;
+  const calls = { inspect: 0, recall: 0, shorten: 0, drop: 0, handoff: 0 };
+  let errors = 0;
+  let shortens = 0;
+  let nullEdits = 0;
+  let partialHandoffs = 0;
+  let fullHandoffs = 0;
+  let piCompactions = 0;
+  let handoffSkipped = 0;
+
+  for (const entry of branch) {
+    const raw = sourceContent(entry);
+    if (raw !== undefined && !(entry.type === "message" && isSkippedAssistant(entry.message))) {
+      rawChars += size(raw);
+    } else if (entry.type === "message" && entry.message.role === "bashExecution" && !entry.message.excludeFromContext) {
+      rawChars += entry.message.command.length + entry.message.output.length;
+    }
+    if (entry.type === "message" && entry.message.role === "assistant" && !isSkippedAssistant(entry.message)) {
+      for (const block of entry.message.content) {
+        if (block.type !== "toolCall" || block.name !== toolName) continue;
+        const action = (block.arguments as Record<string, unknown> | undefined)?.action;
+        if (typeof action === "string" && Object.hasOwn(calls, action)) calls[action as keyof typeof calls]++;
+      }
+    } else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === toolName && entry.message.isError) {
+      errors++;
+    } else if (entry.type === "context_edit") {
+      if (entry.replacement === null) nullEdits++;
+      else if (isShortenEdit(entry)) shortens++;
+    } else if (entry.type === "compaction") {
+      // fromHook: Pi's own compaction may copy an earlier handoff summary (and its mark) into its merged summary.
+      if (entry.fromHook && entry.summary.includes(handoffAppliedMark)) {
+        if (entry.firstKeptEntryId === entry.id) fullHandoffs++;
+        else partialHandoffs++;
+      } else {
+        piCompactions++;
+      }
+    }
+    if (hasSkippedHandoff(entry)) handoffSkipped++;
+  }
+
+  // shortcut: assumes no other extension writes null context_edits; tag FreeHand drops if coexisting becomes supported.
+  const dropped = Math.max(0, nullEdits - partialHandoffs * 2);
+  const handoffs = partialHandoffs + fullHandoffs;
+  const pct = rawChars > 0 ? `${((activeChars / rawChars) * 100).toFixed(1)}%` : "0%";
+  const readOnly = readOnlySummary(projected);
+  const largest = active
+    .map(({ id, message }, i) => ({
+      index: i + 1,
+      id,
+      label: message.role === "toolResult" ? `tool ${message.toolName}` : message.role,
+      chars: size(message.content),
+    }))
+    .sort((a, b) => b.chars - a.chars)
+    .slice(0, 3)
+    .map((e) => `#${e.index} ${e.id} ${e.label} ${fmt(e.chars)} chars`)
+    .join(", ");
+
+  return [
+    meter(ctx),
+    `Auto-compact: ${autoCompactEnabled ? `on (--${autoCompactFlag})` : "off (FreeHand manages)"} | cache hit ${cacheHit}`,
+    `Active: ${active.length} ${active.length === 1 ? "entry" : "entries"} (${roles.user} user, ${roles.assistant} assistant, ${roles.toolResult} tool, ${roles.custom} custom) | archived ${archived.length}`,
+    ...(readOnly ? [readOnly] : []),
+    `Size: active ${fmt(activeChars)} of ${fmt(rawChars)} raw chars on this branch (${pct}, includes /compact)`,
+    ...(largest ? [`Largest: ${largest}`] : []),
+    `Calls: inspect ${calls.inspect}, recall ${calls.recall}, shorten ${calls.shorten}, drop ${calls.drop}, handoff ${calls.handoff} | errors ${errors}`,
+    `Applied: shorten ${shortens}, drop ${dropped} ${dropped === 1 ? "entry" : "entries"}, handoff ${handoffs} (${partialHandoffs} partial, ${fullHandoffs} full) | handoff skipped ${handoffSkipped} | Pi compactions ${piCompactions}`,
+  ].join("\n");
+}
+
+function notify(ctx: ExtensionContext, text: string, type: "info" | "warning" | "error") {
+  // Print mode (-p) binds a no-op UI context; console.log reaches the terminal (stderr under Pi's stdout guard).
+  if (ctx.hasUI) ctx.ui.notify(text, type);
+  else console.log(text);
 }
 
 function handoffReceipt(keepFromId: string | null) {
   return `The context will hand off (${keepFromId ? `keeping ${keepFromId} onward` : "starting fresh"}) if this tool batch completes.`;
 }
-
-const handoffNotApplied = " | handoff not applied: context changed this turn; call handoff again if still needed";
 
 function textResult(text: string, images: ImageContent[] = []): { content: (TextContent | ImageContent)[]; details: undefined } {
   return { content: [{ type: "text", text }, ...images], details: undefined };
@@ -271,6 +409,19 @@ export default function (pi: ExtensionAPI) {
     type: "boolean",
     default: false,
     description: "Keep Pi's threshold auto-compaction. FreeHand leaves it off; overflow recovery stays on either way.",
+  });
+
+  pi.registerCommand("freehand", {
+    description: "Show FreeHand context status for this session",
+    getArgumentCompletions: (prefix) => ("status".startsWith(prefix) ? [{ value: "status", label: "status" }] : null),
+    handler: async (args, ctx) => {
+      const sub = args.trim();
+      if (sub && sub !== "status") {
+        notify(ctx, "Usage: /freehand [status]", "warning");
+        return;
+      }
+      notify(ctx, statusReport(ctx, Boolean(pi.getFlag(autoCompactFlag))), "info");
+    },
   });
 
   pi.registerTool({
@@ -329,13 +480,7 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "inspect") {
         // Entries on this branch that no longer reach the model: dropped, or behind a handoff or /compact.
         const visible = new Set(allEditable.map((entry) => entry.id));
-        const archived = ctx.sessionManager.getBranch().flatMap((entry): { id: string; label: string; content: ContextEditableContent }[] => {
-          if (visible.has(entry.id) || busy.has(entry.id)) return [];
-          if (entry.type === "custom_message") return [{ id: entry.id, label: "custom", content: entry.content }];
-          if (entry.type !== "message" || !isEditable(entry.message) || isSkippedAssistant(entry.message)) return [];
-          const label = entry.message.role === "toolResult" ? `tool ${entry.message.toolName}` : entry.message.role;
-          return [{ id: entry.id, label, content: entry.message.content }];
-        });
+        const archived = archivedEntries(ctx.sessionManager.getBranch(), visible, busy);
         const list = params.archived
           ? archived
           : entries.map(({ id, message }) => ({ id, label: message.role === "toolResult" ? `tool ${message.toolName}` : message.role, content: message.content }));
@@ -449,12 +594,11 @@ export default function (pi: ExtensionAPI) {
     // A handoff that reaches here was not applied. Say so in the latest message or summary an earlier handler proposed
     // (it may hide this turn), else in the status line below; neither adds a user message of its own.
     const noteAt = handoff ? event.entries.findLastIndex((entry) => entry.type === "compaction" || entry.type === "custom_message") : -1;
-    const note = `[context_freehand]${handoffNotApplied}`;
     const proposed = event.entries.map((entry, i) => {
       if (i !== noteAt) return entry;
-      if (entry.type === "compaction") return { ...entry, summary: `${entry.summary}\n\n${note}` };
+      if (entry.type === "compaction") return { ...entry, summary: `${entry.summary}\n\n${handoffNote}` };
       if (entry.type === "custom_message") {
-        return { ...entry, content: typeof entry.content === "string" ? `${entry.content}\n\n${note}` : [...entry.content, { type: "text" as const, text: note }] };
+        return { ...entry, content: typeof entry.content === "string" ? `${entry.content}\n\n${handoffNote}` : [...entry.content, { type: "text" as const, text: handoffNote }] };
       }
       return entry;
     });

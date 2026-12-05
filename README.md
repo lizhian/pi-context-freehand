@@ -30,6 +30,8 @@ The model manages its context through one model-only tool, `context_freehand`:
 
 Edits and handoffs apply at `turn_end` only if the tool batch completes without an abort. Beyond provider rules, nothing gates an edit on size: each edit invalidates the provider's prompt cache after the edited entry and the edit call itself stays in context, so the model is told to edit large entries and batch edits together, and the next status line shows the effect.
 
+Run `/freehand` or `/freehand status` to inspect the current session's context snapshot (active vs. raw branch size, largest active entries, auto-compact mode, cache hit rate, and FreeHand call/applied counts) without adding anything to model context.
+
 Known limit: unlike FreeHand, a provider rejection of an edited context is not rolled back automatically. Pi asks the provider to drop thinking blocks whose prefix changed only for Anthropic models with mid-conversation effort support and for Bedrock Claude Opus 4.7+ and 5-series models outside GovCloud. Other Claude thinking setups (other direct Anthropic models, Bedrock Claude 4.5/4.6, GovCloud) may reject a replay after an earlier entry is edited. Use `/tree` to return to a point before the edit.
 
 Inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand), which needs none of this coordination: one process, one editor of the transcript. Built on [Pi's native `context_edit`](https://docs.pi.dev/latest/session-format#contexteditentry) and `compaction` session entries instead of letting the model rewrite raw transcript JSON.
