@@ -16,6 +16,31 @@ pi install git:github.com/lizhian/pi-context-freehand
 
 ## 工作原理
 
+```mermaid
+flowchart TD
+    Start["模型看到 [context_freehand] 状态行"] --> Call{"工具回合是否调用 context_freehand？"}
+
+    Call -->|"否，其他工具"| Status["turn_end：通过 context_edit 将状态行附加到最后一条 toolResult"]
+    Call -->|"inspect / recall"| ReadOnly["execute：返回条目列表或原始条目分页（含图片）"]
+    ReadOnly --> Status
+
+    Call -->|"shorten / drop"| ValidateEdit["execute：校验目标与角色交替规则，返回回执"]
+    ValidateEdit -->|"批次完成未中止"| ApplyEdit["turn_end：写入 context_edit（替换或置空）+ 状态行"]
+
+    Call -->|"handoff（单独调用）"| Contest{"更早扩展是否改动了本回合？"}
+    Contest -->|否| ApplyHandoff["turn_end：写入 compaction 摘要 + 状态行（部分交接省略本回合）"]
+    Contest -->|是| BackOut["turn_end：跳过交接并附带重试提示"]
+
+    Status --> Project["Pi 投影下回合上下文（原始历史留在磁盘，可供 recall / /tree）"]
+    ApplyEdit --> Project
+    ApplyHandoff --> Project
+    BackOut --> Project
+    Project --> Start
+
+    AutoCompact["Pi 阈值自动压缩"] -.->|"默认取消，--freehand-auto-compact 可保留"| CompactGate["session_before_compact（溢出恢复与 /compact 不受影响）"]
+    StatusCmd["/freehand status"] -.->|"只读快照，不进上下文"| Project
+```
+
 每个已完成且包含工具调用的回合结束后，扩展会通过 `context_edit` 将一条 `[context_freehand]` 状态行（当前分支回合数、估算上下文占用、全会话 token 与花费、已运行时长）附加到该回合最后一条 `toolResult` 末尾。这样做可以保持磁盘上和 TUI 中原始工具输出的干净，避免在严格校验角色交替的模型提供商（Bedrock、Gemini、OpenAI 兼容端点）上注入额外的用户角色消息，跨回合保留 prompt cache 前缀，并在该回合日后被 `shorten` 或 `drop` 时自动一并移除状态行。
 
 与 FreeHand 一致，扩展默认关闭 Pi 的阈值自动压缩，把日常上下文清理交由模型自主决定。上下文溢出恢复与手动 `/compact` 仍正常可用；溢出恢复需要 Pi 的 `compaction.enabled` 保持为 `true`（默认值）。如需保留 Pi 的阈值自动压缩，可在启动时传入 `--freehand-auto-compact`。
@@ -35,6 +60,46 @@ pi install git:github.com/lizhian/pi-context-freehand
 已知限制：与 FreeHand 不同，若提供商拒绝了经过编辑的上下文，本扩展不会自动回滚。Pi 仅对支持会话中动态调整 effort 的 Anthropic 模型，以及 GovCloud 之外的 Bedrock Claude Opus 4.7+ 和 5 系列模型请求丢弃前缀变化后的 thinking 块；其他 Claude thinking 配置（其他直连 Anthropic 模型、Bedrock Claude 4.5/4.6、GovCloud）在早期条目被编辑后重放可能会被拒绝，此时可通过 `/tree` 回到编辑前的节点。
 
 灵感来自 [Microsoft FreeHand](https://github.com/microsoft/FreeHand)（单进程直接编辑记录，无需扩展间协调）。本扩展基于 Pi 原生的 [`context_edit`](https://docs.pi.dev/latest/session-format#contexteditentry) 和 `compaction` 会话条目实现，而非让模型直接改写原始 JSON 对话记录。
+
+## 典型示例
+
+**处理前** — 产生一大段测试日志（`#3`）并误读了一个无关文件（`#4`–`#5`）后，`inspect` 看到的内容：
+
+```text
+[context_freehand] turn 3 | context 18,900 / 200,000 tokens (9%) | total in 41,200 (cached 19,800) out 1,450, $0.0520 | 2.1 min elapsed
+Active entries (1–7 of 7, oldest first):
+#1  a1b2c3d4  user  47 chars  Fix the flaky auth test and run the full suite.
+#2  b2c3d4e5  assistant  39 chars  [tool call bash {"command":"npm test"}]
+#3  c3d4e5f6  tool bash  42,800 chars  FAIL test/auth.test.ts:42 ... (800 lines of test output)
+#4  d4e5f6a7  assistant  46 chars  [tool call read {"path":"src/legacy.ts"}]
+#5  e5f6a7b8  tool read  18,500 chars  // unrelated legacy module checked by mistake ...
+#6  f6a7b8c9  assistant  120 chars  Found the race in src/auth.ts. [tool call edit ...]
+#7  07a8b9c0  tool edit  20 chars  Updated src/auth.ts.
+```
+
+**模型在同一回合批量发起两次编辑**（减少缓存失效，并保持工具调用成对）：
+
+```json
+{ "action": "shorten", "id": "c3d4e5f6", "summary": "npm test failed only in test/auth.test.ts:42 (token expiry race). Other 84 tests passed." }
+{ "action": "drop", "id": "e5f6a7b8" }
+```
+
+**处理后** — `turn_end` 生效：`#3` 被替换为精简摘要，`#4` 与 `#5` 作为一对工具调用/结果被一并移除（共应用 3 条 `context_edit`；原始记录仍完整留在磁盘上供 `recall`）：
+
+```text
+# 附加在本次编辑回合最后一条 toolResult 上的状态行：
+[context_freehand] turn 4 | context ~3,600 / 200,000 tokens (2%) | 3 edits applied | total in 60,400 (cached 38,500) out 1,620, $0.0640 | 2.4 min elapsed
+
+# 活跃上下文中的早期条目（本次编辑回合本身会保留到后续 drop 或 handoff）：
+Archived: 2 (inspect archived=true, then recall by id)
+#1  a1b2c3d4  user  47 chars  Fix the flaky auth test and run the full suite.
+#2  b2c3d4e5  assistant  39 chars  [tool call bash {"command":"npm test"}]
+#3  c3d4e5f6  tool bash  156 chars  [context_freehand summary of c3d4e5f6; use recall for the original] npm test failed only in test/aut
+#4  f6a7b8c9  assistant  120 chars  Found the race in src/auth.ts. [tool call edit ...]
+#5  07a8b9c0  tool edit  20 chars  Updated src/auth.ts.
+```
+
+等修完这个 bug、阶段结束后，模型还可以单独调用一次 `handoff` 并写明可召回 ID（如 `c3d4e5f6`），把前面全部回合收拢为一条独立的 `compaction` 摘要，同时原始条目依然能按 ID 召回。
 
 ## 状态查看命令
 

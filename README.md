@@ -16,6 +16,31 @@ To try it for one invocation, run `pi -e git:github.com/lizhian/pi-context-freeh
 
 ## How it works
 
+```mermaid
+flowchart TD
+    Start["Model sees [context_freehand] status line"] --> Call{"Tool turn calls context_freehand?"}
+
+    Call -->|"No, other tools"| Status["turn_end: attach status line to last toolResult via context_edit"]
+    Call -->|"inspect / recall"| ReadOnly["execute: return entry list or original page + images"]
+    ReadOnly --> Status
+
+    Call -->|"shorten / drop"| ValidateEdit["execute: validate target & alternation, return receipt"]
+    ValidateEdit -->|"batch completes"| ApplyEdit["turn_end: append context_edit (replace or null) + status line"]
+
+    Call -->|"handoff (sole call)"| Contest{"Earlier extension changed turn?"}
+    Contest -->|No| ApplyHandoff["turn_end: append compaction summary + status line (omit turn if partial)"]
+    Contest -->|Yes| BackOut["turn_end: skip handoff and append retry notice"]
+
+    Status --> Project["Pi projects next-turn context (raw history stays on disk for recall / /tree)"]
+    ApplyEdit --> Project
+    ApplyHandoff --> Project
+    BackOut --> Project
+    Project --> Start
+
+    AutoCompact["Pi threshold auto-compact"] -.->|"cancelled unless --freehand-auto-compact"| CompactGate["session_before_compact (overflow recovery & /compact stay on)"]
+    StatusCmd["/freehand status"] -.->|"read-only report"| Project
+```
+
 After each completed tool turn, the extension attaches a `[context_freehand]` status line (turn count along the current branch, estimated context usage, session-wide tokens and cost, and elapsed time) to that turn's final `toolResult` via a `context_edit`. That keeps raw tool outputs clean on disk and in the TUI, avoids injecting extra user-role messages on strict providers (Bedrock, Gemini, OpenAI-compatible endpoints), preserves prompt-cache prefixes across turns, and removes the status line automatically if that turn is later shortened or dropped.
 
 Pi's threshold auto-compaction is disabled by default so the model owns routine cleanup, matching FreeHand. Overflow recovery and manual `/compact` still work; overflow recovery needs Pi's `compaction.enabled` setting to stay `true` (the default). Pass `--freehand-auto-compact` to keep Pi's threshold auto-compaction enabled.
@@ -35,6 +60,46 @@ Edits and handoffs apply at `turn_end` only if the tool batch completes without 
 Known limit: unlike FreeHand, a provider rejection of an edited context is not rolled back automatically. Pi asks the provider to drop thinking blocks whose prefix changed only for Anthropic models with mid-conversation effort support and for Bedrock Claude Opus 4.7+ and 5-series models outside GovCloud. Other Claude thinking setups (other direct Anthropic models, Bedrock Claude 4.5/4.6, GovCloud) may reject a replay after an earlier entry is edited. Use `/tree` to return to a point before the edit.
 
 Inspired by [Microsoft FreeHand](https://github.com/microsoft/FreeHand), which needs none of this coordination: one process, one editor of the transcript. Built on [Pi's native `context_edit`](https://docs.pi.dev/latest/session-format#contexteditentry) and `compaction` session entries instead of letting the model rewrite raw transcript JSON.
+
+## Example
+
+**Before** — after a large test log (`#3`) and an unrelated file read (`#4`–`#5`), `inspect` shows:
+
+```text
+[context_freehand] turn 3 | context 18,900 / 200,000 tokens (9%) | total in 41,200 (cached 19,800) out 1,450, $0.0520 | 2.1 min elapsed
+Active entries (1–7 of 7, oldest first):
+#1  a1b2c3d4  user  47 chars  Fix the flaky auth test and run the full suite.
+#2  b2c3d4e5  assistant  39 chars  [tool call bash {"command":"npm test"}]
+#3  c3d4e5f6  tool bash  42,800 chars  FAIL test/auth.test.ts:42 ... (800 lines of test output)
+#4  d4e5f6a7  assistant  46 chars  [tool call read {"path":"src/legacy.ts"}]
+#5  e5f6a7b8  tool read  18,500 chars  // unrelated legacy module checked by mistake ...
+#6  f6a7b8c9  assistant  120 chars  Found the race in src/auth.ts. [tool call edit ...]
+#7  07a8b9c0  tool edit  20 chars  Updated src/auth.ts.
+```
+
+**Model batches two edits in one turn** (preserving cache and pairing):
+
+```json
+{ "action": "shorten", "id": "c3d4e5f6", "summary": "npm test failed only in test/auth.test.ts:42 (token expiry race). Other 84 tests passed." }
+{ "action": "drop", "id": "e5f6a7b8" }
+```
+
+**After** — at `turn_end`, `#3` is replaced with the summary and `#4` + `#5` are dropped together as a tool pair (3 `context_edit` entries applied; raw history stays on disk for `recall`):
+
+```text
+# Status line attached to the edit turn's last toolResult:
+[context_freehand] turn 4 | context ~3,600 / 200,000 tokens (2%) | 3 edits applied | total in 60,400 (cached 38,500) out 1,620, $0.0640 | 2.4 min elapsed
+
+# Earlier entries in active context (plus the edit turn itself until dropped or handed off):
+Archived: 2 (inspect archived=true, then recall by id)
+#1  a1b2c3d4  user  47 chars  Fix the flaky auth test and run the full suite.
+#2  b2c3d4e5  assistant  39 chars  [tool call bash {"command":"npm test"}]
+#3  c3d4e5f6  tool bash  156 chars  [context_freehand summary of c3d4e5f6; use recall for the original] npm test failed only in test/aut
+#4  f6a7b8c9  assistant  120 chars  Found the race in src/auth.ts. [tool call edit ...]
+#5  07a8b9c0  tool edit  20 chars  Updated src/auth.ts.
+```
+
+When the bug-fix phase finishes, the model can call `handoff` alone with a standalone summary (noting recall IDs like `c3d4e5f6`), collapsing the earlier turns into a single `compaction` entry while keeping originals recallable by ID.
 
 ## Status command
 
