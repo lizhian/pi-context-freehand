@@ -11,13 +11,10 @@ import type {
 import { Type } from "typebox";
 
 const toolName = "context_freehand";
-const summaryLimit = 2_000;
-const handoffLimit = 20_000;
+const summaryLimit = 20_000;
 const pageSize = 2_000;
 const inspectPageSize = 30;
-// shortcut: an edit call plus its receipt costs roughly this many characters; measure them if edits misjudge savings.
-const editOverhead = 150;
-// shortcut: images count as a flat 4,800 characters (~1,200 tokens); measure real image tokens if this misjudges savings.
+// shortcut: images count as a flat 4,800 characters (~1,200 tokens); measure real image tokens if this misjudges the meter.
 const imageSize = 4_800;
 const autoCompactFlag = "freehand-auto-compact";
 
@@ -76,11 +73,6 @@ function size(content: ContextEditableContent, replaceableOnly = false): number 
 
 function replacementText(id: string, summary: string) {
   return `[context_freehand summary of ${id}; use recall for the original]\n${summary}`;
-}
-
-// The summary also stays in context inside the shorten call (untrimmed), so it counts twice.
-function savesEnough(length: number, id: string, summary: string, inCall = summary.length) {
-  return length - replacementText(id, summary).length - inCall > editOverhead;
 }
 
 // Keep tool calls (for pairing), signed/redacted thinking, and textSignature in their original order.
@@ -177,22 +169,36 @@ function breaksAlternation(projected: ProjectedSessionEntry[], groupIds: Set<str
   return false;
 }
 
-// An assistant turn and its tool results leave together; entries that would break user/assistant alternation can only be shortened.
+// The smallest unit that can leave without unpaired tool calls: a user message with its whole exchange (up to the
+// next user message), an assistant turn with its tool results, or one custom message. Alternation is checked last.
 function dropGroup(
-  entries: Editable[],
+  all: Editable[],
+  busy: Set<string>,
   projected: ProjectedSessionEntry[],
   id: string,
   alreadyDropped: Set<string> = new Set(),
 ): Editable[] | undefined {
-  const target = entries.find((entry) => entry.id === id);
-  if (!target || target.message.role === "user") return;
-  // Plain replies stay shorten-only like user messages: they carry the model's answers to the user.
-  if (target.message.role === "assistant" && !target.message.content.some((block) => block.type === "toolCall")) return;
-  const owner = target.message.role === "toolResult"
-    ? entries.slice(0, entries.indexOf(target)).findLast(({ message }) => message.role === "assistant")
-    : target;
-  const group = target.message.role === "custom" ? [target] : owner ? toolGroup(entries, owner) : [];
-  if (!group.includes(target)) return;
+  const target = all.find((entry) => entry.id === id && !busy.has(entry.id));
+  if (!target) return;
+  const at = all.indexOf(target);
+  let group: Editable[];
+  if (target.message.role === "user") {
+    // The exchange runs to the next user message or read-only message (bash output, a summary), whichever comes first.
+    const from = projected.findIndex((entry) => entry.sourceEntry.id === target.id);
+    const editableIds = new Set(all.map((entry) => entry.id));
+    const stop = projected.findIndex((entry, i) => i > from && entry.messages.some(isSent)
+      && (!editableIds.has(entry.sourceEntry.id) || entry.messages[0]?.role === "user"));
+    const span = new Set(projected.slice(from, stop < 0 ? undefined : stop).map((entry) => entry.sourceEntry.id));
+    group = all.filter((entry) => span.has(entry.id));
+  } else if (target.message.role === "custom") {
+    group = [target];
+  } else {
+    const owner = target.message.role === "toolResult"
+      ? all.slice(0, at).findLast(({ message }) => message.role === "assistant")
+      : target;
+    group = owner ? toolGroup(all, owner) : [];
+  }
+  if (!group.includes(target) || group.some((entry) => busy.has(entry.id))) return;
   const groupIds = new Set(group.map((entry) => entry.id));
   const nextDropped = new Set([...alreadyDropped, ...groupIds]);
   if (breaksAlternation(projected, groupIds, nextDropped)) return;
@@ -239,7 +245,7 @@ function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0, handoff = f
     } else {
       const tokens = Math.max(0, usage.tokens - Math.round(savedChars / 4));
       const pct = Math.round((tokens / usage.contextWindow) * 100);
-      context = `${savedChars > 0 ? "~" : ""}${n(tokens)} / ${n(usage.contextWindow)} tokens (${pct}%)`;
+      context = `${savedChars !== 0 ? "~" : ""}${n(tokens)} / ${n(usage.contextWindow)} tokens (${pct}%)`;
     }
   }
   const applied = handoff
@@ -272,7 +278,7 @@ export default function (pi: ExtensionAPI) {
     label: "Manage context",
     description: "Manage your own context: inspect usage and active entries in chronological order, shorten or drop earlier entries, recall an original user, assistant, tool-result, or custom entry (including images), or hand off to a fresh or partially kept context starting from your summary.",
     promptGuidelines: [
-      "Your context is yours to manage. After each tool turn, a [context_freehand] line reports turn count, context size, session usage, and elapsed time. Use context_freehand to inspect active entries in order, shorten or drop earlier entries once no longer needed verbatim, or handoff (optionally passing id to keep from a later entry onward) when a phase ends. Original user, assistant, tool-result, and custom entries stay recallable by ID; summaries and ! bash output do not.",
+      "Your context is yours to manage. After each tool turn, a [context_freehand] line reports turn count, context size, session usage, and elapsed time. Use context_freehand to inspect active entries in order, rewrite (shorten) or drop any earlier entry, including a whole user exchange that no longer matters, or handoff (optionally passing id to keep from a later entry onward) when a phase ends. inspect with archived=true lists what you removed; original user, assistant, tool-result, and custom entries stay recallable by ID; summaries and ! bash output do not.",
       "Each edit invalidates the prompt cache after the edited entry, and a shorten summary also stays in your call, so edit large entries and batch edits together.",
       "Call handoff alone, after reading every result you need: everything before id (or everything so far if id is omitted, including parallel tool results) moves behind the summary; its user, assistant, tool-result, and custom entries stay recallable by ID. A handoff summary must stand alone: goal, user requirements, progress, key decisions, next steps, exact paths and errors, and IDs of entries you may want to recall.",
     ],
@@ -284,10 +290,11 @@ export default function (pi: ExtensionAPI) {
       })),
       summary: Type.Optional(Type.String({
         minLength: 1,
-        maxLength: handoffLimit,
-        description: `Your replacement text: up to ${summaryLimit} characters for shorten, ${handoffLimit} for handoff.`,
+        maxLength: summaryLimit,
+        description: `Your replacement text for shorten or handoff, up to ${summaryLimit} characters.`,
       })),
       offset: Type.Optional(Type.Integer({ minimum: 0, description: "Page offset for inspect (entry index) or recall (character offset). Use the next offset returned by the previous page." })),
+      archived: Type.Optional(Type.Boolean({ description: "For inspect: list entries no longer in context (dropped, shortened originals stay active, pre-handoff or pre-compaction) so you can recall them." })),
     }),
     async execute(callId, params, _signal, _onUpdate, ctx) {
       const summary = params.summary?.trim();
@@ -320,28 +327,42 @@ export default function (pi: ExtensionAPI) {
       const entries = allEditable.filter((entry) => !busy.has(entry.id));
 
       if (params.action === "inspect") {
-        const readOnly = readOnlySummary(projected);
-        const readOnlyLines = readOnly ? [readOnly] : [];
-        if (!entries.length) return textResult([meter(ctx), ...readOnlyLines, "No editable entries."].join("\n"));
+        // Entries on this branch that no longer reach the model: dropped, or behind a handoff or /compact.
+        const visible = new Set(allEditable.map((entry) => entry.id));
+        const archived = ctx.sessionManager.getBranch().flatMap((entry): { id: string; label: string; content: ContextEditableContent }[] => {
+          if (visible.has(entry.id) || busy.has(entry.id)) return [];
+          if (entry.type === "custom_message") return [{ id: entry.id, label: "custom", content: entry.content }];
+          if (entry.type !== "message" || !isEditable(entry.message) || isSkippedAssistant(entry.message)) return [];
+          const label = entry.message.role === "toolResult" ? `tool ${entry.message.toolName}` : entry.message.role;
+          return [{ id: entry.id, label, content: entry.message.content }];
+        });
+        const list = params.archived
+          ? archived
+          : entries.map(({ id, message }) => ({ id, label: message.role === "toolResult" ? `tool ${message.toolName}` : message.role, content: message.content }));
+        const readOnly = params.archived ? undefined : readOnlySummary(projected);
+        const readOnlyLines = [
+          ...(readOnly ? [readOnly] : []),
+          ...(!params.archived && archived.length ? [`Archived: ${archived.length} (inspect archived=true, then recall by id)`] : []),
+        ];
+        if (!list.length) return textResult([meter(ctx), ...readOnlyLines, params.archived ? "No archived entries." : "No editable entries."].join("\n"));
         const offset = params.offset ?? 0;
-        if (offset >= entries.length) throw new Error(`Invalid inspect offset. Active entries: ${entries.length}.`);
-        const sized = entries.map((entry, index) => ({ ...entry, index: index + 1, size: size(entry.message.content) }));
+        if (offset >= list.length) throw new Error(`Invalid inspect offset. ${params.archived ? "Archived" : "Active"} entries: ${list.length}.`);
+        const sized = list.map((entry, index) => ({ ...entry, index: index + 1, size: size(entry.content) }));
         const slice = sized.slice(offset, offset + inspectPageSize);
         const end = offset + slice.length;
-        const more = end < entries.length ? `; next offset: ${end}` : "";
-        const header = `Active entries (${offset + 1}–${end} of ${entries.length}, oldest first${more}):`;
-        const largest = entries.length > inspectPageSize
+        const more = end < list.length ? `; next offset: ${end}` : "";
+        const header = `${params.archived ? "Archived" : "Active"} entries (${offset + 1}–${end} of ${list.length}, oldest first${more}):`;
+        const largest = list.length > inspectPageSize
           ? [`Largest: ${[...sized].sort((a, b) => b.size - a.size).slice(0, 5).map((e) => `#${e.index} ${e.id} (${e.size} chars)`).join(", ")}`]
           : [];
-        const lines = slice.map(({ index, id, message, size }) => {
-          const label = message.role === "toolResult" ? `tool ${message.toolName}` : message.role;
-          return `#${index}  ${id}  ${label}  ${size} chars  ${render(message.content).slice(0, 100).toWellFormed().replace(/\s+/g, " ")}`;
-        });
+        const lines = slice.map(({ index, id, label, content, size }) =>
+          `#${index}  ${id}  ${label}  ${size} chars  ${render(content).slice(0, 100).toWellFormed().replace(/\s+/g, " ")}`
+        );
         return textResult([meter(ctx), ...readOnlyLines, header, ...largest, ...lines].join("\n"));
       }
 
       if (params.action === "handoff") {
-        if (!summary || summary.length > handoffLimit) throw new Error(`A handoff needs a summary of 1–${handoffLimit} characters.`);
+        if (!summary || summary.length > summaryLimit) throw new Error(`A handoff needs a summary of 1–${summaryLimit} characters.`);
         const keepFromId = params.id ?? null;
         if (keepFromId !== null && !validKeepFrom(projected, entries, keepFromId)) {
           throw new Error("Invalid handoff id. Pass a user, assistant, or custom entry that is not the first message in context, or omit id to start fresh.");
@@ -361,18 +382,14 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "shorten") {
         const target = entries.find((entry) => entry.id === id);
         if (!target) throw new Error("No editable entry with that ID in the active context.");
-        const inCall = params.summary?.length ?? 0;
-        if (!summary || inCall > summaryLimit || !savesEnough(size(target.message.content, true), id, summary, inCall)) {
-          throw new Error(`Provide a summary of at most ${summaryLimit} characters that saves context by estimate. The summary counts twice: in the edit and in this call, so it must be under half the replaceable text.`);
-        }
+        // Same check turn_end applies, so a receipt never promises an edit that is then skipped.
+        if (!summary || summary.length > summaryLimit) throw new Error(`Provide a non-empty summary of at most ${summaryLimit} characters.`);
+        if (size(target.message.content, true) === 0) throw new Error("This entry has nothing replaceable (only signed thinking and tool calls).");
         return { ...textResult(`Edit for ${id} will apply if this tool batch completes.`), details: { action: "shorten", id, summary } satisfies Action };
       }
 
-      const group = dropGroup(entries, projected, id);
-      if (!group) throw new Error("Cannot drop this entry (must be a custom message or paired tool turn that keeps user/assistant alternation). Use shorten instead.");
-      if (group.reduce((sum, entry) => sum + size(entry.message.content), 0) <= editOverhead) {
-        throw new Error("Dropping this costs more context than it saves (the drop call and its receipt stay).");
-      }
+      const group = dropGroup(allEditable, busy, projected, id);
+      if (!group) throw new Error("Cannot drop this entry: it is in your current turn, or removing it would leave two user or two assistant turns side by side. Use shorten, or drop the user message that starts its exchange instead.");
       const ids = group.map((entry) => entry.id).join(", ");
       return { ...textResult(`Drop of ${ids} will apply if this tool batch completes; recall(id) still reads the originals.`), details: { action: "drop", id } satisfies Action };
     },
@@ -398,7 +415,7 @@ export default function (pi: ExtensionAPI) {
     // An earlier turn_end handler already changed what the model will read; compacting over it could hide that unread.
     const contested = event.entries.some((entry) => entry.type === "compaction" || entry.type === "custom_message"
       || (entry.type === "context_edit" && entry.replacement !== null && busy.has(entry.targetId)));
-    if (handoff && !contested && handoff.summary.trim() && handoff.summary.length <= handoffLimit) {
+    if (handoff && !contested && handoff.summary.trim() && handoff.summary.length <= summaryLimit) {
       if (handoff.keepFromId === null || validKeepFrom(projected, entries, handoff.keepFromId)) {
         // For partial handoff, omit the handoff turn itself so the summary is not duplicated inside toolCall arguments.
         const omitHandoffTurn: ContextEditEntryDraft[] = handoff.keepFromId !== null
@@ -447,14 +464,14 @@ export default function (pi: ExtensionAPI) {
       if (action.action !== "shorten") continue;
       const target = entries.find((entry) => entry.id === action.id);
       if (!target) continue;
-      if (!action.summary.trim() || action.summary.length > summaryLimit || !savesEnough(size(target.message.content, true), target.id, action.summary)) continue;
+      if (!action.summary.trim() || action.summary.length > summaryLimit || size(target.message.content, true) === 0) continue;
       edits.set(target.id, { type: "context_edit", targetId: target.id, replacement: { content: shortened(target.message, target.id, action.summary) } });
     }
     const dropped = new Set<string>();
     for (const action of actions) {
       if (action.action !== "drop") continue;
-      const group = dropGroup(entries, projected, action.id, dropped);
-      if (!group || group.reduce((sum, entry) => sum + size(entry.message.content), 0) <= editOverhead) continue;
+      const group = dropGroup(allEditable, busy, projected, action.id, dropped);
+      if (!group) continue;
       for (const { id } of group) {
         dropped.add(id);
         edits.set(id, { type: "context_edit", targetId: id, replacement: null });

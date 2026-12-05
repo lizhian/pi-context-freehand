@@ -35,6 +35,10 @@ export default function (pi: ExtensionAPI) {
       if (entry.type === "custom_message") ids.custom = entry.id;
       if (entry.type !== "message") continue;
       if (entry.message.role === "user" && !ids.user) ids.user = entry.id;
+      const said = JSON.stringify(entry.message.content);
+      if (entry.message.role === "user" && said.includes("Keep question")) ids.keepUser = entry.id;
+      if (entry.message.role === "user" && said.includes("Side question?")) ids.tangentUser = entry.id;
+      if (entry.message.role === "assistant" && said.includes("Side answer.")) ids.tangentReply = entry.id;
       if (entry.message.role === "assistant") {
         if (entry.message.content.some((b) => b.type === "toolCall" && b.id === logCallId)) ids.logAssistant = entry.id;
         if (entry.message.content.some((b) => b.type === "toolCall" && b.id === noiseCallId)) ids.noiseAssistant = entry.id;
@@ -141,6 +145,41 @@ export default function (pi: ExtensionAPI) {
         return fauxAssistantMessage("CONTEST_OK");
       },
     ]);
+  } else if (mode === "tangent") {
+    // Run 1 leaves an exchange; run 2 drops it whole and a plain reply.
+    faux.setResponses(process.env.PI_FREEHAND_TANGENT_RUN === "2"
+      ? [
+        () => {
+          assert.ok(ids.tangentUser && ids.tangentReply);
+          return fauxAssistantMessage([
+            // The user message takes its whole exchange (the plain reply) with it.
+            fauxToolCall(tool, { action: "drop", id: ids.tangentUser }, { id: "drop-tangent" }),
+            // A rewrite longer than the original is allowed: the model decides, not a savings gate.
+            fauxToolCall(tool, { action: "shorten", id: ids.keepUser, summary: "Keep me. " + "l".repeat(400) }, { id: "longer-edit" }),
+            // Over the limit by code points as well as UTF-16 units: refused up front, not promised and then skipped.
+            fauxToolCall(tool, { action: "shorten", id: ids.keepUser, summary: "🧪".repeat(10_001) }, { id: "astral-edit" }),
+          ], { stopReason: "toolUse" });
+        },
+        ({ messages }) => {
+          const text = JSON.stringify(messages);
+          assert.ok(!text.includes("Side question?") && !text.includes("Side answer."), "the tangent exchange is gone");
+          // The exchange stops at the ! bash message, so it and the reply after it stay.
+          assert.ok(text.includes("BASH_MARK") && text.includes("After bash."), "the exchange stops at the bash message");
+          const keep = messages.find((m) => m.role === "user" && JSON.stringify(m.content).includes("Keep me. "));
+          assert.ok(keep && !JSON.stringify(keep.content).includes("Keep question"), "the longer rewrite replaced the user message");
+          assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "longer-edit" && !m.isError));
+          assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "astral-edit" && m.isError));
+          assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "drop-tangent" && !m.isError));
+          return call(tool, { action: "inspect", archived: true }, "inspect-archived");
+        },
+        ({ messages }) => {
+          const archived = JSON.stringify(messages.find((m) => m.role === "toolResult" && m.toolCallId === "inspect-archived")?.content);
+          assert.ok(archived.includes(ids.tangentUser) && archived.includes(ids.tangentReply), "dropped entries are listed");
+          return fauxAssistantMessage("TANGENT_OK");
+        },
+      ]
+      : [fauxAssistantMessage({ "1": "Keep answer.", "1b": "Side answer.", "1c": "Next answer." }[process.env.PI_FREEHAND_TANGENT_RUN ?? "1"] ?? "")]);
+
   } else if (mode === "edge") {
     faux.setResponses([
       // Two turns reuse one tool call id, as some OpenAI-compatible servers do.
@@ -152,8 +191,6 @@ export default function (pi: ExtensionAPI) {
         return fauxAssistantMessage([
           fauxToolCall(tool, { action: "drop", id: ids.noiseResult }, { id: "drop-second-noise" }),
           fauxToolCall(tool, { action: "drop", id: ids.custom }, { id: "drop-custom" }),
-          // Trimmed, this saves enough of the 514-char custom message; the untrimmed text staying in the call does not.
-          fauxToolCall(tool, { action: "shorten", id: ids.custom, summary: " ".repeat(400) + "fact" }, { id: "padded-edit" }),
         ], { stopReason: "toolUse" });
       },
       ({ messages }) => {
@@ -165,9 +202,7 @@ export default function (pi: ExtensionAPI) {
         assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "drop-second-noise" && !m.isError));
         // Dropping the custom message would join "First reply" and the current assistant turn.
         assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "drop-custom" && m.isError
-          && m.content.some((b) => b.type === "text" && b.text.includes("alternation"))));
-        assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "padded-edit" && m.isError
-          && m.content.some((b) => b.type === "text" && b.text.includes("saves context"))));
+          && m.content.some((b) => b.type === "text" && b.text.includes("side by side"))));
         return fauxAssistantMessage("EDGE_OK");
       },
     ]);
@@ -312,13 +347,11 @@ export default function (pi: ExtensionAPI) {
           fauxToolCall(tool, { action: "shorten", id: ids.noiseResult, summary: "Should lose to drop" }, { id: "conflict-noise" }),
           fauxToolCall(tool, { action: "shorten", id: "__SELF__", summary: "Cannot edit in-flight turn" }, { id: "self-edit" }),
           fauxToolCall(tool, { action: "shorten", id: ids.thinkingAssistant, summary: "No text to shorten" }, { id: "signed-thinking-edit" }),
+          // The first user exchange holds the current turn, so it cannot be dropped.
           fauxToolCall(tool, { action: "drop", id: ids.user }, { id: "drop-user" }),
           fauxToolCall(tool, { action: "shorten", id: "missing-entry", summary }, { id: "invalid-edit" }),
           fauxToolCall(tool, { action: "shorten", id: ids.logResult, summary: "   " }, { id: "blank-edit" }),
-          // A 2,000-char summary of the ~4,000-char user message costs more than it saves (it counts twice).
-          fauxToolCall(tool, { action: "shorten", id: ids.user, summary: "x".repeat(2_000) }, { id: "small-saving-edit" }),
           fauxToolCall(tool, { action: "handoff", id: ids.thinkingAssistant, summary: "Not alone" }, { id: "handoff-not-solo" }),
-          fauxToolCall(tool, { action: "shorten", id: ids.logResult, summary: "s".repeat(2_001) }, { id: "over-limit-edit" }),
           fauxToolCall(tool, { action: "inspect", offset: 999 }, { id: "bad-inspect-offset" }),
           fauxToolCall(tool, { action: "handoff", id: ids.logResult, summary: "Bad cut on toolResult" }, { id: "handoff-tool-cut" }),
           fauxToolCall(tool, { action: "handoff", id: ids.user, summary: "Bad cut on first entry" }, { id: "handoff-first-cut" }),
@@ -361,14 +394,15 @@ export default function (pi: ExtensionAPI) {
 
         for (const id of [
           "self-edit", "signed-thinking-edit", "drop-user", "invalid-edit",
-          "blank-edit", "small-saving-edit", "bad-inspect-offset",
-          "handoff-tool-cut", "handoff-first-cut", "handoff-not-solo", "over-limit-edit",
+          "blank-edit", "bad-inspect-offset",
+          "handoff-tool-cut", "handoff-first-cut", "handoff-not-solo",
         ]) {
           assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === id && m.isError), `expected error for ${id}`);
         }
         const errorText = (id: string) => JSON.stringify(messages.find((m) => m.role === "toolResult" && m.toolCallId === id)?.content);
         assert.ok(errorText("handoff-tool-cut").includes("Invalid handoff id") && errorText("handoff-first-cut").includes("Invalid handoff id"));
         assert.ok(errorText("handoff-not-solo").includes("handoff alone"));
+        assert.ok(errorText("drop-user").includes("current turn"));
         return call(tool, { action: "handoff", id: ids.thinkingAssistant, summary: partialHandoffSummary }, "partial-handoff-call");
       },
       // Turn 7: verify partial handoff kept thinkingAssistant onward, omitted its own handoff turn (no duplicate summary); then full handoff.

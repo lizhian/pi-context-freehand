@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixture.ts", import.meta.url));
 const contest = fileURLToPath(new URL("./contest.ts", import.meta.url));
+const bashMark = fileURLToPath(new URL("./bash-mark.ts", import.meta.url));
 
 function runPi(directory, session, prompt, mode, extraArgs = [], firstArgs = []) {
   const agentDir = join(directory, "agent");
@@ -76,6 +77,26 @@ test("--freehand-auto-compact re-enables Pi threshold auto-compaction", () => {
     assert.ok(compaction, "expected threshold auto-compaction when flag is enabled");
     assert.ok(compaction.summary.includes("AUTO_COMPACT_SUMMARY"));
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the model can drop a whole obsolete exchange, rewrite freely, and list what it removed", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-context-freehand-tangent-"));
+  const session = join(directory, "session.jsonl");
+  try {
+    for (const [run, prompt, first] of [
+      ["1", "Keep question " + "k".repeat(300), []],
+      ["1b", "Side question?", []],
+      ["1c", "Next.", ["-e", bashMark]],
+      ["2", "Now clean up.", []],
+    ]) {
+      process.env.PI_FREEHAND_TANGENT_RUN = run;
+      const out = runPi(directory, session, prompt, "tangent", [], first).trim();
+      if (run === "2") assert.equal(out, "TANGENT_OK");
+    }
+  } finally {
+    delete process.env.PI_FREEHAND_TANGENT_RUN;
     rmSync(directory, { recursive: true, force: true });
   }
 });
