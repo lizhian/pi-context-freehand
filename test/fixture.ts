@@ -28,9 +28,11 @@ function call(name: string, args: Parameters<typeof fauxToolCall>[1], id: string
 
 export default function (pi: ExtensionAPI) {
   const ids: Record<string, string> = {};
+  let noiseRuns = 0;
 
   function scan(ctx: { sessionManager: { getBranch: () => ReturnType<Parameters<Parameters<ExtensionAPI["on"]>[1]>[1]["sessionManager"]["getBranch"]> } }) {
     for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === "custom_message") ids.custom = entry.id;
       if (entry.type !== "message") continue;
       if (entry.message.role === "user" && !ids.user) ids.user = entry.id;
       if (entry.message.role === "assistant") {
@@ -49,8 +51,18 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  const mode = process.env.PI_FREEHAND_TEST_MODE ?? "edit";
+  let injected = false;
   pi.on("session_start", (_event, ctx) => scan(ctx));
-  pi.on("turn_end", (_event, ctx) => scan(ctx));
+  // Messages appended by turn_end handlers are only persisted after them.
+  pi.on("turn_start", (_event, ctx) => scan(ctx));
+  pi.on("turn_end", (event, ctx) => {
+    scan(ctx);
+    // Edge mode: put a custom message between two assistant turns.
+    if (mode !== "edge" || injected || event.toolResults.length) return;
+    injected = true;
+    return { entries: [...event.entries, { type: "custom_message", customType: "test", content: "Injected note " + "c".repeat(500), display: false }], continue: true };
+  });
   // Replace sentinel "__SELF__" with the already-persisted current turn assistant ID to verify execute() rejects busy entries.
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName === tool && event.input && typeof event.input === "object" && (event.input as { id?: unknown }).id === "__SELF__") {
@@ -89,7 +101,8 @@ export default function (pi: ExtensionAPI) {
     description: "Return a noisy output to drop.",
     parameters: Type.Object({}),
     async execute() {
-      return { content: [{ type: "text", text: noise }], details: undefined };
+      noiseRuns++;
+      return { content: [{ type: "text", text: `${noise} #${noiseRuns}` }], details: undefined };
     },
   });
   pi.registerTool({
@@ -104,9 +117,61 @@ export default function (pi: ExtensionAPI) {
 
   // 20k context window makes Pi's threshold (20k - 18,500 = 1,500 tokens) trigger easily unless cancelled.
   const faux = fauxProvider({ models: [{ id: "context-test", contextWindow: 20_000, input: ["text", "image"] }] });
-  const mode = process.env.PI_FREEHAND_TEST_MODE ?? "edit";
 
-  if (mode === "auto-compact") {
+  if (mode === "contest") {
+    faux.setResponses([
+      call(tool, { action: "handoff", summary: "Contested handoff" }, "contest-handoff"),
+      ({ messages }) => {
+        const kind = process.env.PI_FREEHAND_CONTEST ?? "message";
+        const read = (m: (typeof messages)[number]) => m.role !== "assistant" && m.role !== "system" ? JSON.stringify(m.content) : "";
+        const nonSystem = messages.filter((m) => m.role !== "system");
+        const carried = { hook: "Hook hint", "old-edit": "Corrected requirement" }[kind];
+        if (carried) {
+          // Not contested: the handoff applies and carries the unread text in its summary.
+          assert.equal(nonSystem.length, 1);
+          assert.ok(read(nonSystem[0]).includes("Contested handoff") && read(nonSystem[0]).includes(carried));
+          return fauxAssistantMessage("CONTEST_OK");
+        }
+        const expected = { message: "Other extension note", edit: "Unread edit text", compaction: "Other summary", "hide-message": "Other extension note" }[kind];
+        assert.ok(!messages.some((m) => read(m).includes("Contested handoff")), "no handoff compaction applied");
+        assert.ok(expected && messages.some((m) => read(m).includes(expected)), "the other extension's change stays visible");
+        assert.ok(messages.some((m) => read(m).includes("handoff not applied")), "the model is told to retry");
+        // The retry note never adds a user message right after a summary.
+        for (let i = 1; i < nonSystem.length; i++) assert.ok(!(nonSystem[i - 1].role === "user" && nonSystem[i].role === "user" && read(nonSystem[i]).includes("handoff not applied")));
+        return fauxAssistantMessage("CONTEST_OK");
+      },
+    ]);
+  } else if (mode === "edge") {
+    faux.setResponses([
+      // Two turns reuse one tool call id, as some OpenAI-compatible servers do.
+      call("make_noise", {}, noiseCallId),
+      call("make_noise", {}, noiseCallId),
+      fauxAssistantMessage("First reply"),
+      () => {
+        assert.ok(ids.custom && ids.noiseResult);
+        return fauxAssistantMessage([
+          fauxToolCall(tool, { action: "drop", id: ids.noiseResult }, { id: "drop-second-noise" }),
+          fauxToolCall(tool, { action: "drop", id: ids.custom }, { id: "drop-custom" }),
+          // Trimmed, this saves enough of the 514-char custom message; the untrimmed text staying in the call does not.
+          fauxToolCall(tool, { action: "shorten", id: ids.custom, summary: " ".repeat(400) + "fact" }, { id: "padded-edit" }),
+        ], { stopReason: "toolUse" });
+      },
+      ({ messages }) => {
+        const noiseResults = messages.filter((m) => m.role === "toolResult" && m.toolCallId === noiseCallId);
+        assert.equal(noiseResults.length, 1, "only the second noise turn is dropped");
+        assert.ok(noiseResults[0].content[0]?.type === "text" && noiseResults[0].content[0].text.endsWith(" #1"), "the first noise turn survives");
+        assert.equal(messages.filter((m) => m.role === "assistant"
+          && m.content.some((b) => b.type === "toolCall" && b.id === noiseCallId)).length, 1);
+        assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "drop-second-noise" && !m.isError));
+        // Dropping the custom message would join "First reply" and the current assistant turn.
+        assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "drop-custom" && m.isError
+          && m.content.some((b) => b.type === "text" && b.text.includes("alternation"))));
+        assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === "padded-edit" && m.isError
+          && m.content.some((b) => b.type === "text" && b.text.includes("saves context"))));
+        return fauxAssistantMessage("EDGE_OK");
+      },
+    ]);
+  } else if (mode === "auto-compact") {
     faux.setResponses([
       call("make_log", {}, logCallId),
       fauxAssistantMessage("AUTO_COMPACT_SUMMARY"),
@@ -250,7 +315,10 @@ export default function (pi: ExtensionAPI) {
           fauxToolCall(tool, { action: "drop", id: ids.user }, { id: "drop-user" }),
           fauxToolCall(tool, { action: "shorten", id: "missing-entry", summary }, { id: "invalid-edit" }),
           fauxToolCall(tool, { action: "shorten", id: ids.logResult, summary: "   " }, { id: "blank-edit" }),
-          fauxToolCall(tool, { action: "shorten", id: ids.logResult, summary: "x".repeat(1_500) }, { id: "small-saving-edit" }),
+          // A 2,000-char summary of the ~4,000-char user message costs more than it saves (it counts twice).
+          fauxToolCall(tool, { action: "shorten", id: ids.user, summary: "x".repeat(2_000) }, { id: "small-saving-edit" }),
+          fauxToolCall(tool, { action: "handoff", id: ids.thinkingAssistant, summary: "Not alone" }, { id: "handoff-not-solo" }),
+          fauxToolCall(tool, { action: "shorten", id: ids.logResult, summary: "s".repeat(2_001) }, { id: "over-limit-edit" }),
           fauxToolCall(tool, { action: "inspect", offset: 999 }, { id: "bad-inspect-offset" }),
           fauxToolCall(tool, { action: "handoff", id: ids.logResult, summary: "Bad cut on toolResult" }, { id: "handoff-tool-cut" }),
           fauxToolCall(tool, { action: "handoff", id: ids.user, summary: "Bad cut on first entry" }, { id: "handoff-first-cut" }),
@@ -294,10 +362,13 @@ export default function (pi: ExtensionAPI) {
         for (const id of [
           "self-edit", "signed-thinking-edit", "drop-user", "invalid-edit",
           "blank-edit", "small-saving-edit", "bad-inspect-offset",
-          "handoff-tool-cut", "handoff-first-cut",
+          "handoff-tool-cut", "handoff-first-cut", "handoff-not-solo", "over-limit-edit",
         ]) {
           assert.ok(messages.some((m) => m.role === "toolResult" && m.toolCallId === id && m.isError), `expected error for ${id}`);
         }
+        const errorText = (id: string) => JSON.stringify(messages.find((m) => m.role === "toolResult" && m.toolCallId === id)?.content);
+        assert.ok(errorText("handoff-tool-cut").includes("Invalid handoff id") && errorText("handoff-first-cut").includes("Invalid handoff id"));
+        assert.ok(errorText("handoff-not-solo").includes("handoff alone"));
         return call(tool, { action: "handoff", id: ids.thinkingAssistant, summary: partialHandoffSummary }, "partial-handoff-call");
       },
       // Turn 7: verify partial handoff kept thinkingAssistant onward, omitted its own handoff turn (no duplicate summary); then full handoff.
@@ -313,6 +384,7 @@ export default function (pi: ExtensionAPI) {
         assert.ok(!nonSystem.some((m) => m.role === "assistant"
           && m.content.some((b) => b.type === "toolCall" && b.id === "partial-handoff-call")));
         assert.equal(JSON.stringify(nonSystem).split(partialHandoffSummary).length - 1, 1, "partial handoff summary must not appear twice");
+        assert.ok(nonSystem[0].content.some((b) => b.type === "text" && b.text.includes("[context_freehand] turn") && b.text.includes("handoff applied")));
         return call(tool, { action: "handoff", summary: handoffSummary }, "handoff-call");
       },
       // Turn 8: verify fresh context after full handoff contains only the handoff summary (besides system).
@@ -321,7 +393,7 @@ export default function (pi: ExtensionAPI) {
         assert.equal(nonSystem.length, 1);
         assert.equal(nonSystem[0]?.role, "user");
         assert.ok(Array.isArray(nonSystem[0].content)
-          && nonSystem[0].content.some((b) => b.type === "text" && b.text.includes(handoffSummary)));
+          && nonSystem[0].content.some((b) => b.type === "text" && b.text.includes(handoffSummary) && b.text.includes("unknown until the next response")));
         return fauxAssistantMessage(longFinalReply);
       },
     ]);

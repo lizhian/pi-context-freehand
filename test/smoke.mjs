@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixture.ts", import.meta.url));
+const contest = fileURLToPath(new URL("./contest.ts", import.meta.url));
 
-function runPi(directory, session, prompt, mode, extraArgs = []) {
+function runPi(directory, session, prompt, mode, extraArgs = [], firstArgs = []) {
   const agentDir = join(directory, "agent");
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
@@ -18,7 +19,7 @@ function runPi(directory, session, prompt, mode, extraArgs = []) {
   const args = [
     "--agent-dir", agentDir, "--session", session, "--offline",
     "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-approve",
-    "--no-builtin-tools", "--model", "faux/context-test", "-e", extension, "-e", fixture,
+    "--no-builtin-tools", "--model", "faux/context-test", ...firstArgs, "-e", extension, "-e", fixture,
     ...extraArgs, "-p", prompt,
   ];
   return execFileSync("pi", args, {
@@ -76,6 +77,28 @@ test("--freehand-auto-compact re-enables Pi threshold auto-compaction", () => {
     assert.ok(compaction.summary.includes("AUTO_COMPACT_SUMMARY"));
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("drop scopes tool results by position and keeps assistant turns apart", () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-context-freehand-edge-"));
+  try {
+    assert.equal(runPi(directory, join(directory, "session.jsonl"), "Run edge cases.", "edge").trim(), "EDGE_OK");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a handoff defers to an earlier extension's change this turn and keeps hook-added receipt text", () => {
+  for (const kind of ["message", "edit", "compaction", "hide-message", "hook", "old-edit"]) {
+    const directory = mkdtempSync(join(tmpdir(), "pi-context-freehand-contest-"));
+    process.env.PI_FREEHAND_CONTEST = kind;
+    try {
+      assert.equal(runPi(directory, join(directory, "session.jsonl"), "Run contest.", "contest", [], ["-e", contest]).trim(), "CONTEST_OK", kind);
+    } finally {
+      delete process.env.PI_FREEHAND_CONTEST;
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
 });
 

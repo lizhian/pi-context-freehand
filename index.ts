@@ -15,7 +15,8 @@ const summaryLimit = 2_000;
 const handoffLimit = 20_000;
 const pageSize = 2_000;
 const inspectPageSize = 30;
-const minSaving = 2_000;
+// shortcut: an edit call plus its receipt costs roughly this many characters; measure them if edits misjudge savings.
+const editOverhead = 150;
 // shortcut: images count as a flat 4,800 characters (~1,200 tokens); measure real image tokens if this misjudges savings.
 const imageSize = 4_800;
 const autoCompactFlag = "freehand-auto-compact";
@@ -77,9 +78,9 @@ function replacementText(id: string, summary: string) {
   return `[context_freehand summary of ${id}; use recall for the original]\n${summary}`;
 }
 
-// The summary also stays in context inside the shorten call, so it counts twice.
-function savesEnough(length: number, id: string, summary: string) {
-  return length - replacementText(id, summary).length - summary.length >= minSaving;
+// The summary also stays in context inside the shorten call (untrimmed), so it counts twice.
+function savesEnough(length: number, id: string, summary: string, inCall = summary.length) {
+  return length - replacementText(id, summary).length - inCall > editOverhead;
 }
 
 // Keep tool calls (for pairing), signed/redacted thinking, and textSignature in their original order.
@@ -122,6 +123,11 @@ function editable(entries: ProjectedSessionEntry[]): Editable[] {
   );
 }
 
+// What the provider actually receives.
+function isSent(m: AgentMessage): boolean {
+  return m.role !== "system" && !isSkippedAssistant(m) && !(m.role === "bashExecution" && m.excludeFromContext);
+}
+
 function readOnlySummary(projected: ProjectedSessionEntry[]): string | undefined {
   const parts: string[] = [];
   for (const { messages } of projected) {
@@ -136,37 +142,37 @@ function readOnlySummary(projected: ProjectedSessionEntry[]): string | undefined
   if (parts.length) return `Read-only in context (archive via handoff): ${parts.join(", ")}`;
 }
 
+// Results directly follow their assistant; match by position because some providers reuse call ids across turns.
 function toolGroup(entries: Editable[], owner: Editable): Editable[] {
   if (owner.message.role !== "assistant") return [];
   const calls = new Set(owner.message.content.flatMap((block) => block.type === "toolCall" ? [block.id] : []));
-  return [owner, ...entries.filter(({ message }) => message.role === "toolResult" && calls.has(message.toolCallId))];
+  const group = [owner];
+  for (const entry of entries.slice(entries.indexOf(owner) + 1)) {
+    // delete: each call takes one result, so a later orphan with a reused id is not pulled in.
+    if (entry.message.role !== "toolResult" || !calls.delete(entry.message.toolCallId)) break;
+    group.push(entry);
+  }
+  return group;
 }
 
 function isUserLike(role: AgentMessage["role"]): boolean {
   return role !== "assistant" && role !== "system";
 }
 
-// Bedrock and strict providers reject conversations that start with assistant or have consecutive user turns.
-function breaksAlternation(
-  projected: ProjectedSessionEntry[],
-  groupIds: Set<string>,
-  allDropped: Set<string>,
-  checkAdjacentUsers: boolean,
-): boolean {
+// Bedrock and strict providers reject conversations that start with assistant or newly join two same-side turns.
+function breaksAlternation(projected: ProjectedSessionEntry[], groupIds: Set<string>, allDropped: Set<string>): boolean {
   const active = projected
-    .map((entry) => ({
-      id: entry.sourceEntry.id,
-      messages: entry.messages.filter((m) => m.role !== "system" && !isSkippedAssistant(m)),
-    }))
+    .map((entry) => ({ id: entry.sourceEntry.id, messages: entry.messages.filter(isSent) }))
     .filter((entry) => entry.messages.length > 0);
   const kept = active.filter((entry) => !allDropped.has(entry.id));
   if (kept[0]?.messages[0]?.role === "assistant") return true;
-  if (!checkAdjacentUsers) return false;
+  // Only a removed span holding the other side can create a new same-side pair; existing pairs are Pi-native.
+  const groupSides = new Set(active.filter((entry) => groupIds.has(entry.id)).flatMap((entry) => entry.messages.map((m) => isUserLike(m.role))));
   for (let i = 0; i < active.length; i++) {
     if (!groupIds.has(active[i].id)) continue;
     const prev = active.slice(0, i).findLast((entry) => !allDropped.has(entry.id))?.messages.at(-1);
     const next = active.slice(i + 1).find((entry) => !allDropped.has(entry.id))?.messages[0];
-    if (prev && next && isUserLike(prev.role) && isUserLike(next.role)) return true;
+    if (prev && next && isUserLike(prev.role) === isUserLike(next.role) && groupSides.has(!isUserLike(prev.role))) return true;
   }
   return false;
 }
@@ -180,25 +186,26 @@ function dropGroup(
 ): Editable[] | undefined {
   const target = entries.find((entry) => entry.id === id);
   if (!target || target.message.role === "user") return;
-  const group = target.message.role === "custom"
-    ? [target]
-    : (() => {
-      const callId = target.message.role === "toolResult" ? target.message.toolCallId : undefined;
-      const owner = callId === undefined ? target : entries.find(({ message }) =>
-        message.role === "assistant" && message.content.some((block) => block.type === "toolCall" && block.id === callId)
-      );
-      return owner?.message.role === "assistant" ? toolGroup(entries, owner) : undefined;
-    })();
-  if (!group) return;
+  // Plain replies stay shorten-only like user messages: they carry the model's answers to the user.
+  if (target.message.role === "assistant" && !target.message.content.some((block) => block.type === "toolCall")) return;
+  const owner = target.message.role === "toolResult"
+    ? entries.slice(0, entries.indexOf(target)).findLast(({ message }) => message.role === "assistant")
+    : target;
+  const group = target.message.role === "custom" ? [target] : owner ? toolGroup(entries, owner) : [];
+  if (!group.includes(target)) return;
   const groupIds = new Set(group.map((entry) => entry.id));
   const nextDropped = new Set([...alreadyDropped, ...groupIds]);
-  if (breaksAlternation(projected, groupIds, nextDropped, target.message.role !== "custom")) return;
+  if (breaksAlternation(projected, groupIds, nextDropped)) return;
   return group;
 }
 
-function validKeepFrom(entries: Editable[], id: string): boolean {
+function validKeepFrom(projected: ProjectedSessionEntry[], entries: Editable[], id: string): boolean {
   const index = entries.findIndex((entry) => entry.id === id);
-  return index > 0 && entries[index].message.role !== "toolResult";
+  if (index < 0 || entries[index].message.role === "toolResult") return false;
+  if (index > 0) return true;
+  // The first editable entry is a cut only when a read-only summary or bash message precedes it.
+  const at = projected.findIndex((entry) => entry.sourceEntry.id === id);
+  return projected.slice(0, at).some((entry) => entry.messages.some(isSent));
 }
 
 function entryUsage(entry: SessionEntry) {
@@ -208,12 +215,13 @@ function entryUsage(entry: SessionEntry) {
   if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") return entry.usage;
 }
 
-function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0): string {
+function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0, handoff = false): string {
   const usage = ctx.getContextUsage();
-  let turns = 0;
+  // Turns count along the branch so every line in context has a lower number than a newer one, even after /fork.
+  const turns = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
   const total = { input: 0, cacheRead: 0, output: 0, cost: 0 };
-  for (const entry of ctx.sessionManager.getBranch()) {
-    if (entry.type === "message" && entry.message.role === "assistant") turns++;
+  // Spend is session-wide like FreeHand's counters and Pi's footer: it does not shrink when /tree moves to another branch.
+  for (const entry of ctx.sessionManager.getEntries()) {
     const u = entryUsage(entry);
     if (!u) continue;
     total.input += u.input + u.cacheRead + u.cacheWrite;
@@ -223,7 +231,9 @@ function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0): string {
   }
   const n = (value: number) => value.toLocaleString("en-US");
   let context = "unknown";
-  if (usage) {
+  if (handoff) {
+    context = `unknown until the next response${usage ? ` / ${n(usage.contextWindow)} tokens` : ""}`;
+  } else if (usage) {
     if (usage.tokens == null) {
       context = `unknown / ${n(usage.contextWindow)} tokens`;
     } else {
@@ -232,11 +242,19 @@ function meter(ctx: ExtensionContext, savedChars = 0, editCount = 0): string {
       context = `${savedChars > 0 ? "~" : ""}${n(tokens)} / ${n(usage.contextWindow)} tokens (${pct}%)`;
     }
   }
-  const applied = editCount > 0 ? ` | ${editCount} edit${editCount === 1 ? "" : "s"} applied` : "";
+  const applied = handoff
+    ? " | handoff applied; supersedes [context_freehand] lines with a lower turn number"
+    : editCount > 0 ? ` | ${editCount} edit${editCount === 1 ? "" : "s"} applied` : "";
   const startedAt = Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "");
   const elapsed = Number.isFinite(startedAt) ? ` | ${Math.max(0, (Date.now() - startedAt) / 60_000).toFixed(1)} min elapsed` : "";
   return `[context_freehand] turn ${turns} | context ${context}${applied} | total in ${n(total.input)} (cached ${n(total.cacheRead)}) out ${n(total.output)}, $${total.cost.toFixed(4)}${elapsed}`;
 }
+
+function handoffReceipt(keepFromId: string | null) {
+  return `The context will hand off (${keepFromId ? `keeping ${keepFromId} onward` : "starting fresh"}) if this tool batch completes.`;
+}
+
+const handoffNotApplied = " | handoff not applied: context changed this turn; call handoff again if still needed";
 
 function textResult(text: string, images: ImageContent[] = []): { content: (TextContent | ImageContent)[]; details: undefined } {
   return { content: [{ type: "text", text }, ...images], details: undefined };
@@ -252,17 +270,17 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: toolName,
     label: "Manage context",
-    description: "Manage your own context: inspect usage and active entries in chronological order, shorten or drop earlier entries, recall an original (including images), or hand off to a fresh or partially kept context starting from your summary.",
+    description: "Manage your own context: inspect usage and active entries in chronological order, shorten or drop earlier entries, recall an original user, assistant, tool-result, or custom entry (including images), or hand off to a fresh or partially kept context starting from your summary.",
     promptGuidelines: [
-      "Your context is yours to manage. After each tool turn, a [context_freehand] line reports turn count, context size, session usage, and elapsed time. Use context_freehand to inspect active entries in order, shorten or drop earlier entries once no longer needed verbatim, or handoff (optionally passing id to keep from a later entry onward) when a phase ends. Originals stay recallable by ID.",
+      "Your context is yours to manage. After each tool turn, a [context_freehand] line reports turn count, context size, session usage, and elapsed time. Use context_freehand to inspect active entries in order, shorten or drop earlier entries once no longer needed verbatim, or handoff (optionally passing id to keep from a later entry onward) when a phase ends. Original user, assistant, tool-result, and custom entries stay recallable by ID; summaries and ! bash output do not.",
       "Each edit invalidates the prompt cache after the edited entry, and a shorten summary also stays in your call, so edit large entries and batch edits together.",
-      "Call handoff by itself: everything before id (or everything so far if id is omitted, including parallel tool results) moves behind the summary, recallable by ID. A handoff summary must stand alone: goal, user requirements, progress, key decisions, next steps, exact paths and errors, and IDs of entries you may want to recall.",
+      "Call handoff alone, after reading every result you need: everything before id (or everything so far if id is omitted, including parallel tool results) moves behind the summary; its user, assistant, tool-result, and custom entries stay recallable by ID. A handoff summary must stand alone: goal, user requirements, progress, key decisions, next steps, exact paths and errors, and IDs of entries you may want to recall.",
     ],
     exposure: "model-only",
     parameters: Type.Object({
       action: StringEnum(["inspect", "shorten", "drop", "recall", "handoff"] as const),
       id: Type.Optional(Type.String({
-        description: "Session entry ID from inspect. Required for shorten, drop, and recall. Optional for handoff: keep this entry (must be user, assistant, or custom after the first entry) and everything after it verbatim; omit to start fresh from the summary alone.",
+        description: "Session entry ID from inspect. Required for shorten, drop, and recall. Optional for handoff: keep this entry (user, assistant, or custom, not the first message in context) and everything after it verbatim, so the summary must cover everything before it; omit to start fresh from the summary alone.",
       })),
       summary: Type.Optional(Type.String({
         minLength: 1,
@@ -325,12 +343,15 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "handoff") {
         if (!summary || summary.length > handoffLimit) throw new Error(`A handoff needs a summary of 1–${handoffLimit} characters.`);
         const keepFromId = params.id ?? null;
-        if (keepFromId !== null && !validKeepFrom(entries, keepFromId)) {
-          throw new Error("Invalid handoff id. Pass a user, assistant, or custom entry after the first active entry, or omit id to start fresh.");
+        if (keepFromId !== null && !validKeepFrom(projected, entries, keepFromId)) {
+          throw new Error("Invalid handoff id. Pass a user, assistant, or custom entry that is not the first message in context, or omit id to start fresh.");
         }
-        const scope = keepFromId ? `keeping ${keepFromId} onward` : "starting fresh";
+        // A sibling result would be archived before you read it, so handoff must be the turn's only call.
+        if (currentAssistant?.message.role !== "assistant" || currentAssistant.message.content.filter((block) => block.type === "toolCall").length > 1) {
+          throw new Error("Call handoff alone in its own turn, after reading every tool result you need. Nothing was handed off.");
+        }
         return {
-          ...textResult(`The context will hand off (${scope}) if this tool batch completes.`),
+          ...textResult(handoffReceipt(keepFromId)),
           details: { action: "handoff", summary, keepFromId } satisfies Action,
         };
       }
@@ -340,19 +361,20 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "shorten") {
         const target = entries.find((entry) => entry.id === id);
         if (!target) throw new Error("No editable entry with that ID in the active context.");
-        if (!summary || summary.length > summaryLimit || !savesEnough(size(target.message.content, true), id, summary)) {
-          throw new Error(`Provide a summary of at most ${summaryLimit} characters that saves at least ${minSaving}. The summary counts twice: in the edit and in this call.`);
+        const inCall = params.summary?.length ?? 0;
+        if (!summary || inCall > summaryLimit || !savesEnough(size(target.message.content, true), id, summary, inCall)) {
+          throw new Error(`Provide a summary of at most ${summaryLimit} characters that saves context by estimate. The summary counts twice: in the edit and in this call, so it must be under half the replaceable text.`);
         }
         return { ...textResult(`Edit for ${id} will apply if this tool batch completes.`), details: { action: "shorten", id, summary } satisfies Action };
       }
 
       const group = dropGroup(entries, projected, id);
       if (!group) throw new Error("Cannot drop this entry (must be a custom message or paired tool turn that keeps user/assistant alternation). Use shorten instead.");
-      if (group.reduce((sum, entry) => sum + size(entry.message.content), 0) < minSaving) {
-        throw new Error(`Dropping this saves less than ${minSaving} characters.`);
+      if (group.reduce((sum, entry) => sum + size(entry.message.content), 0) <= editOverhead) {
+        throw new Error("Dropping this costs more context than it saves (the drop call and its receipt stay).");
       }
       const ids = group.map((entry) => entry.id).join(", ");
-      return { ...textResult(`Drop of ${ids} will apply if this tool batch completes.`), details: { action: "drop", id } satisfies Action };
+      return { ...textResult(`Drop of ${ids} will apply if this tool batch completes; recall(id) still reads the originals.`), details: { action: "drop", id } satisfies Action };
     },
   });
 
@@ -361,7 +383,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("turn_end", (event, ctx) => {
-    if (event.outcome !== "completed" || !event.toolResults.length) return;
+    // outcome follows the assistant stopReason only, so an Escape during a sibling tool still reads "completed".
+    if (event.outcome !== "completed" || !event.toolResults.length || ctx.signal?.aborted) return;
     const actions = event.toolResults.flatMap((result) =>
       result.toolName === toolName && !result.isError && isAction(result.details) ? [result.details] : []
     );
@@ -370,29 +393,54 @@ export default function (pi: ExtensionAPI) {
     const busy = new Set([event.messageEntryId, ...event.toolResultEntryIds]);
     const entries = allEditable.filter((entry) => !busy.has(entry.id));
 
-    const handoff = actions.findLast((action) => action.action === "handoff");
-    if (handoff && handoff.summary.trim() && handoff.summary.length <= handoffLimit) {
-      if (handoff.keepFromId === null || validKeepFrom(entries, handoff.keepFromId)) {
-        // For partial handoff, omit a pure-handoff turn itself so the summary is not duplicated inside toolCall arguments.
-        const pureHandoff = event.toolResults.every(
-          (result) => result.toolName === toolName && !result.isError && isAction(result.details) && result.details.action === "handoff"
-        );
-        const omitHandoffTurn: ContextEditEntryDraft[] = handoff.keepFromId !== null && pureHandoff
+    const only = event.toolResults.length === 1 ? actions[0] : undefined;
+    const handoff = only?.action === "handoff" ? only : undefined;
+    // An earlier turn_end handler already changed what the model will read; compacting over it could hide that unread.
+    const contested = event.entries.some((entry) => entry.type === "compaction" || entry.type === "custom_message"
+      || (entry.type === "context_edit" && entry.replacement !== null && busy.has(entry.targetId)));
+    if (handoff && !contested && handoff.summary.trim() && handoff.summary.length <= handoffLimit) {
+      if (handoff.keepFromId === null || validKeepFrom(projected, entries, handoff.keepFromId)) {
+        // For partial handoff, omit the handoff turn itself so the summary is not duplicated inside toolCall arguments.
+        const omitHandoffTurn: ContextEditEntryDraft[] = handoff.keepFromId !== null
           ? [event.messageEntryId, ...event.toolResultEntryIds].map((targetId) => ({
             type: "context_edit",
             targetId,
             replacement: null,
           }))
           : [];
+        // Unread text must not vanish behind the summary: what a tool_result hook added to the receipt, and edits
+        // earlier turn_end handlers made this turn to entries the handoff hides, are carried into it.
+        const extra = render(event.toolResults[0].content).replace(handoffReceipt(handoff.keepFromId), "").trim();
+        const keepAt = handoff.keepFromId === null ? Infinity : projected.findIndex((entry) => entry.sourceEntry.id === handoff.keepFromId);
+        const hiddenEdits = event.entries.flatMap((entry) => {
+          if (entry.type !== "context_edit" || !entry.replacement) return [];
+          const at = projected.findIndex((p) => p.sourceEntry.id === entry.targetId);
+          return at >= 0 && at < keepAt ? [`${entry.targetId}: ${render(entry.replacement.content)}`] : [];
+        });
+        const summary = [
+          handoff.summary,
+          extra && `[unread tool output]\n${extra}`,
+          hiddenEdits.length && `[unread context changes]\n${hiddenEdits.join("\n")}`,
+          meter(ctx, 0, 0, true),
+        ].filter(Boolean).join("\n\n");
         return {
-          entries: [
-            ...event.entries,
-            { type: "compaction", summary: handoff.summary, firstKeptEntryId: handoff.keepFromId },
-            ...omitHandoffTurn,
-          ],
+          entries: [...event.entries, { type: "compaction", summary, firstKeptEntryId: handoff.keepFromId }, ...omitHandoffTurn],
         };
       }
     }
+
+    // A handoff that reaches here was not applied. Say so in the latest message or summary an earlier handler proposed
+    // (it may hide this turn), else in the status line below; neither adds a user message of its own.
+    const noteAt = handoff ? event.entries.findLastIndex((entry) => entry.type === "compaction" || entry.type === "custom_message") : -1;
+    const note = `[context_freehand]${handoffNotApplied}`;
+    const proposed = event.entries.map((entry, i) => {
+      if (i !== noteAt) return entry;
+      if (entry.type === "compaction") return { ...entry, summary: `${entry.summary}\n\n${note}` };
+      if (entry.type === "custom_message") {
+        return { ...entry, content: typeof entry.content === "string" ? `${entry.content}\n\n${note}` : [...entry.content, { type: "text" as const, text: note }] };
+      }
+      return entry;
+    });
 
     const edits = new Map<string, ContextEditEntryDraft>();
     for (const action of actions) {
@@ -406,8 +454,7 @@ export default function (pi: ExtensionAPI) {
     for (const action of actions) {
       if (action.action !== "drop") continue;
       const group = dropGroup(entries, projected, action.id, dropped);
-      if (!group) continue;
-      if (group.reduce((sum, entry) => sum + size(entry.message.content), 0) < minSaving) continue;
+      if (!group || group.reduce((sum, entry) => sum + size(entry.message.content), 0) <= editOverhead) continue;
       for (const { id } of group) {
         dropped.add(id);
         edits.set(id, { type: "context_edit", targetId: id, replacement: null });
@@ -430,9 +477,9 @@ export default function (pi: ExtensionAPI) {
       ? [{
         type: "context_edit",
         targetId: lastTool.id,
-        replacement: { content: [...lastTool.message.content, { type: "text", text: meter(ctx, savedChars, edits.size) }] },
+        replacement: { content: [...lastTool.message.content, { type: "text", text: meter(ctx, savedChars, edits.size) + (handoff && noteAt < 0 ? handoffNotApplied : "") }] },
       }]
       : [];
-    return { entries: [...event.entries, ...edits.values(), ...statusEdit] };
+    return { entries: [...proposed, ...edits.values(), ...statusEdit] };
   });
 }
