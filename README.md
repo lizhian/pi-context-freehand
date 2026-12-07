@@ -120,3 +120,7 @@ Prefer running it alone. Extensions that only read the session, add unrelated to
 ## Test
 
 Run `npm test` with Pi 1.7.0 on your PATH. The CLI tests use Pi's scripted Faux provider and isolated session directories, with no credentials or model service required.
+
+## Community
+
+- [LINUX DO](https://linux.do)

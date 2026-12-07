@@ -120,3 +120,7 @@ Archived: 2 (inspect archived=true, then recall by id)
 ## 测试
 
 在 `PATH` 中包含 Pi 1.7.0 的环境下运行 `npm test`。CLI 测试使用 Pi 内置的脚本化 Faux 提供商与隔离会话目录，无需任何凭据或在线模型服务。
+
+## 社区
+
+- [LINUX DO](https://linux.do)
