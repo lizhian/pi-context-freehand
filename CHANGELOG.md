@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.2] - 2026-12-07
+
+- Added LINUX DO community link to `README.md` and `README.zh-CN.md`.
+
 ## [0.1.1] - 2026-12-07
 
 - Initial release of `pi-context-freehand` for Pi 1.7.0+.
