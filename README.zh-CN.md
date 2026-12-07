@@ -9,10 +9,16 @@
 已在 Pi 1.7.0 上测试通过。
 
 ```sh
+pi install npm:pi-context-freehand
+```
+
+或直接从 GitHub 安装：
+
+```sh
 pi install git:github.com/lizhian/pi-context-freehand
 ```
 
-如果只想单次试用，可运行 `pi -e git:github.com/lizhian/pi-context-freehand`。永久安装后，若 Pi 正在运行，执行 `/reload` 即可生效。
+如果只想单次试用，可运行 `pi -e npm:pi-context-freehand`。永久安装后，若 Pi 正在运行，执行 `/reload` 即可生效。
 
 ## 工作原理
 

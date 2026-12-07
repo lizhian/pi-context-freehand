@@ -9,10 +9,16 @@ FreeHand-style model-managed context for [Pi](https://pi.dev/). The task model s
 Tested on Pi 1.7.0.
 
 ```sh
+pi install npm:pi-context-freehand
+```
+
+Or install directly from GitHub:
+
+```sh
 pi install git:github.com/lizhian/pi-context-freehand
 ```
 
-To try it for one invocation, run `pi -e git:github.com/lizhian/pi-context-freehand`. If Pi is already running after a permanent install, run `/reload`.
+To try it for one invocation, run `pi -e npm:pi-context-freehand`. If Pi is already running after a permanent install, run `/reload`.
 
 ## How it works
 

@@ -1,13 +1,24 @@
 {
   "name": "pi-context-freehand",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Let the task model curate its own context in Pi.",
+  "author": "lizhian",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://github.com/lizhian/pi-context-freehand#readme",
+  "bugs": {
+    "url": "https://github.com/lizhian/pi-context-freehand/issues"
+  },
+  "files": [
+    "index.ts",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md"
+  ],
   "keywords": ["pi-package", "context-management"],
   "repository": {
     "type": "git",
-    "url": "https://github.com/lizhian/pi-context-freehand.git"
+    "url": "git+https://github.com/lizhian/pi-context-freehand.git"
   },
   "scripts": {
     "test": "node --test test/smoke.mjs"
